@@ -21,19 +21,20 @@
    ```
 5. Serve `apps/web/dist` behind Nginx, Caddy, or a CDN proxying `/api` and `/ws` to the Node server.
 
-## Option B — Firebase Hosting + Firebase Auth & Analytics + Node.js API (Recommended Split Architecture)
-AUCTION HUB preserves SQLite, Express REST APIs, and WebSockets on the Node server while connecting the frontend to Firebase project `bidding-68450` (Authentication, Hosting, and Analytics):
+## Option B — Firebase Hosting + Firebase Auth & Analytics + Cloudinary + Node.js API (Recommended Split Architecture)
+AUCTION HUB preserves SQLite, Express REST APIs, and WebSockets on the Node server while connecting to Firebase project `bidding-68450` (Hosting, Authentication, Analytics) and Cloudinary (media storage):
 
-1. Deploy the Express + SQLite + WebSocket backend (`apps/server`) to a Node host with persistent storage (e.g., Render, Railway, Fly.io, Cloud Run with persistent volume, or a VPS):
+1. Deploy the Express + SQLite + WebSocket backend (`apps/server`) to a single-instance Node host / GCE VM with persistent disk:
    - Set `NODE_ENV=production`
    - Set `JWT_SECRET` (minimum 32 random chars)
-   - Set `FIREBASE_PROJECT_ID=bidding-68450` (and optional `FIREBASE_SERVICE_ACCOUNT_JSON` if using revocation checks)
+   - Set `FIREBASE_PROJECT_ID=bidding-68450`
+   - Set `MEDIA_STORAGE_PROVIDER=cloudinary`, `CLOUDINARY_CLOUD_NAME`, `CLOUDINARY_API_KEY`, `CLOUDINARY_API_SECRET`, `CLOUDINARY_FOLDER=auction-hub`
    - Set `CORS_ORIGIN=https://bidding-68450.web.app,https://bidding-68450.firebaseapp.com`
    - Optional `TRUST_PROXY` (defaults to `1` in production for single reverse-proxy hop; supports `1-10`, `loopback`, `uniquelocal`, or comma-separated CIDRs; `true` is rejected)
 2. Configure frontend build environment variables in `.env` (never commit `.env`):
    - `VITE_API_BASE_URL=https://<your-api-domain>`
    - `VITE_WS_BASE_URL=wss://<your-api-domain>`
-   - `VITE_FIREBASE_API_KEY`, `VITE_FIREBASE_AUTH_DOMAIN`, `VITE_FIREBASE_DATABASE_URL`, `VITE_FIREBASE_PROJECT_ID`, `VITE_FIREBASE_STORAGE_BUCKET`, `VITE_FIREBASE_MESSAGING_SENDER_ID`, `VITE_FIREBASE_APP_ID`, `VITE_FIREBASE_MEASUREMENT_ID`
+   - `VITE_FIREBASE_API_KEY`, `VITE_FIREBASE_AUTH_DOMAIN`, `VITE_FIREBASE_DATABASE_URL`, `VITE_FIREBASE_PROJECT_ID`, `VITE_FIREBASE_MESSAGING_SENDER_ID`, `VITE_FIREBASE_APP_ID`, `VITE_FIREBASE_MEASUREMENT_ID`
 3. In Firebase Console (`bidding-68450`) -> **Authentication -> Sign-in method**:
    - Enable **Google** and/or **Email/Password** providers.
    - Ensure `bidding-68450.web.app`, `bidding-68450.firebaseapp.com`, and `localhost` are in **Authorized domains**.
@@ -44,7 +45,7 @@ AUCTION HUB preserves SQLite, Express REST APIs, and WebSockets on the Node serv
    ```
 
 ### Initial Platform Owner (`CREATOR`) Setup via Firebase Admin SDK
-1. In Firebase Console (`bidding-68450`), download a Service Account JSON key (**Project Settings -> Service Accounts -> Generate new private key**) and store it **outside** the repository (or keep it gitignored as `*serviceAccount*.json`).
+1. In Firebase Console (`bidding-68450`), download a Service Account JSON key (**Project Settings -> Service Accounts -> Generate new private key**) and store it **outside** the repository (or keep it gitignored as `*serviceAccount*.json`). *(On GCE with an attached service identity, `FIREBASE_USE_ADC=true` can be used instead.)*
 2. Point `GOOGLE_APPLICATION_CREDENTIALS` to that JSON path (or provide `FIREBASE_SERVICE_ACCOUNT_JSON` via environment variable).
 3. Set `CREATOR_INIT_PASSWORD` temporarily in your shell environment (or omit it to enter a hidden masked password interactively in the terminal) and run:
    ```bash
@@ -53,4 +54,4 @@ AUCTION HUB preserves SQLite, Express REST APIs, and WebSockets on the Node serv
    This initializes/links the single `CREATOR` user (`pothumsanthosh@gmail.com`) in Firebase Authentication, assigns custom claim `{ role: "CREATOR" }` on the backend, and links its Firebase UID to the single SQLite `CREATOR` row.
 4. Immediately clear `CREATOR_INIT_PASSWORD` from your shell if used, and sign in exclusively at `/creator/login` using email and password (public Creator signup and Google Sign-In for Creator are disabled).
 
-> **Note on `firebase/` directory:** `firebase/firestore.rules`, `firebase/firestore.indexes.json`, and `firebase/functions/` are reference artifacts from the Firestore blueprint. Live AUCTION HUB state runs authoritatively on SQLite + WebSockets, so do not overwrite live Hosting/Firebase resources without explicit review.
+> **Note on `firebase/` directory & Firestore:** `firebase/firestore.rules`, `firebase/firestore.indexes.json`, and `firebase/functions/` are reference artifacts only. Live AUCTION HUB state runs authoritatively on SQLite + WebSockets, and Cloud Firestore remains unused.

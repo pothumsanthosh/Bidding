@@ -27,7 +27,6 @@ export function loadOptionalEnvFile(cwd: string = process.cwd()): void {
         process.env[key] = value;
       }
     }
-    break;
   }
 }
 
@@ -94,8 +93,12 @@ export interface ServerConfig {
   trustProxy: TrustProxySetting;
   firebaseProjectId?: string;
   firebaseServiceAccountJson?: string;
-  mediaStorageProvider: 'local' | 'firebase';
+  mediaStorageProvider: 'local' | 'cloudinary' | 'firebase';
   firebaseStorageBucket?: string;
+  cloudinaryCloudName?: string;
+  cloudinaryApiKey?: string;
+  cloudinaryApiSecret?: string;
+  cloudinaryFolder: string;
 }
 
 /**
@@ -185,7 +188,11 @@ export function resolveServerConfig(
     env.FIREBASE_PROJECT_ID?.trim() || env.VITE_FIREBASE_PROJECT_ID?.trim() || undefined;
   const firebaseServiceAccountJson = env.FIREBASE_SERVICE_ACCOUNT_JSON?.trim() || undefined;
   const rawStorageProvider = (env.MEDIA_STORAGE_PROVIDER?.trim() || 'local').toLowerCase();
-  if (rawStorageProvider !== 'local' && rawStorageProvider !== 'firebase') {
+  if (
+    rawStorageProvider !== 'local' &&
+    rawStorageProvider !== 'cloudinary' &&
+    rawStorageProvider !== 'firebase'
+  ) {
     throw new Error(`Invalid MEDIA_STORAGE_PROVIDER: ${env.MEDIA_STORAGE_PROVIDER}`);
   }
   const firebaseStorageBucket =
@@ -193,6 +200,23 @@ export function resolveServerConfig(
   if (rawStorageProvider === 'firebase' && !firebaseStorageBucket) {
     throw new Error(
       'FATAL: FIREBASE_STORAGE_BUCKET is required when MEDIA_STORAGE_PROVIDER=firebase.',
+    );
+  }
+
+  const cloudinaryCloudName = env.CLOUDINARY_CLOUD_NAME?.trim() || undefined;
+  const cloudinaryApiKey = env.CLOUDINARY_API_KEY?.trim() || undefined;
+  const cloudinaryApiSecret = env.CLOUDINARY_API_SECRET?.trim() || undefined;
+  const cloudinaryFolder = (env.CLOUDINARY_FOLDER?.trim() || 'auction-hub').replace(
+    /^\/+|\/+$/g,
+    '',
+  );
+
+  if (
+    rawStorageProvider === 'cloudinary' &&
+    (!cloudinaryCloudName || !cloudinaryApiKey || !cloudinaryApiSecret)
+  ) {
+    throw new Error(
+      'FATAL: CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY, and CLOUDINARY_API_SECRET are required when MEDIA_STORAGE_PROVIDER=cloudinary.',
     );
   }
 
@@ -212,5 +236,9 @@ export function resolveServerConfig(
     firebaseServiceAccountJson,
     mediaStorageProvider: rawStorageProvider,
     firebaseStorageBucket,
+    cloudinaryCloudName,
+    cloudinaryApiKey,
+    cloudinaryApiSecret,
+    cloudinaryFolder,
   };
 }

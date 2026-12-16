@@ -233,7 +233,8 @@ export function createMediaRouter(
     }
 
     const targetPath =
-      asset.storage_provider === 'firebase' && asset.storage_path
+      (asset.storage_provider === 'cloudinary' || asset.storage_provider === 'firebase') &&
+      asset.storage_path
         ? asset.storage_path
         : asset.storage_key;
     const bytes = await mediaStorage.read(targetPath, asset.storage_key);
@@ -306,7 +307,8 @@ export function createMediaRouter(
     }
 
     const targetStoragePath =
-      asset.storage_provider === 'firebase' && asset.storage_path
+      (asset.storage_provider === 'cloudinary' || asset.storage_provider === 'firebase') &&
+      asset.storage_path
         ? asset.storage_path
         : asset.storage_key;
 

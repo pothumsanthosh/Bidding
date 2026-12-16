@@ -4,7 +4,11 @@ import { createFirebaseIdTokenVerifier } from './auth/firebaseAdmin.js';
 import { createDatabase } from './db/schema.js';
 import { seedInitialData } from './db/seed.js';
 import { createApp } from './app.js';
-import { createFirebaseMediaStorage, createLocalMediaStorage } from './media/mediaStorage.js';
+import {
+  createCloudinaryMediaStorage,
+  createFirebaseMediaStorage,
+  createLocalMediaStorage,
+} from './media/mediaStorage.js';
 import { RealtimeHub } from './realtime/hub.js';
 import { processAllExpiredDeadlines } from './engine/auctionService.js';
 
@@ -36,15 +40,26 @@ const verifyFirebaseToken = createFirebaseIdTokenVerifier({
 });
 
 const mediaStorage =
-  config.mediaStorageProvider === 'firebase' && config.firebaseStorageBucket
-    ? createFirebaseMediaStorage({
-        bucketName: config.firebaseStorageBucket,
+  config.mediaStorageProvider === 'cloudinary' &&
+  config.cloudinaryCloudName &&
+  config.cloudinaryApiKey &&
+  config.cloudinaryApiSecret
+    ? createCloudinaryMediaStorage({
+        cloudName: config.cloudinaryCloudName,
+        apiKey: config.cloudinaryApiKey,
+        apiSecret: config.cloudinaryApiSecret,
+        folder: config.cloudinaryFolder,
         mediaDir: config.mediaDir,
-        projectId: config.firebaseProjectId,
-        serviceAccountJson: config.firebaseServiceAccountJson,
-        useApplicationDefault: true,
       })
-    : createLocalMediaStorage(config.mediaDir);
+    : config.mediaStorageProvider === 'firebase' && config.firebaseStorageBucket
+      ? createFirebaseMediaStorage({
+          bucketName: config.firebaseStorageBucket,
+          mediaDir: config.mediaDir,
+          projectId: config.firebaseProjectId,
+          serviceAccountJson: config.firebaseServiceAccountJson,
+          useApplicationDefault: true,
+        })
+      : createLocalMediaStorage(config.mediaDir);
 
 const hub = new RealtimeHub();
 const app = createApp({

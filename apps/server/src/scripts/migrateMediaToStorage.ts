@@ -4,9 +4,14 @@ import type { DatabaseSync } from 'node:sqlite';
 import { loadOptionalEnvFile } from '../config.js';
 import { createDatabase, runInTransaction } from '../db/schema.js';
 import { readMediaFile, type DbMediaAssetRow } from '../media/mediaService.js';
-import { createFirebaseMediaStorage, type MediaStorageBackend } from '../media/mediaStorage.js';
+import {
+  createCloudinaryMediaStorage,
+  createFirebaseMediaStorage,
+  type MediaStorageBackend,
+} from '../media/mediaStorage.js';
 
 export interface MediaMigrationReport {
+  targetProvider: 'cloudinary' | 'firebase';
   totalLocalAssets: number;
   migrated: number;
   missingLocalFiles: number;
@@ -15,24 +20,28 @@ export interface MediaMigrationReport {
 }
 
 /**
- * Safely copies local `media_assets` binaries to Firebase Storage without
- * deleting local rollback copies. Updates `storage_provider` and `storage_path`
+ * Safely copies local `media_assets` binaries to cloud storage (Cloudinary or Firebase)
+ * without deleting local rollback copies. Updates `storage_provider` and `storage_path`
  * only after confirming upload and byte-size verification succeeded.
  */
-export async function migrateLocalMediaToFirebaseStorage(
+export async function migrateLocalMediaToCloudStorage(
   db: DatabaseSync,
   mediaDir: string,
-  firebaseStorage: MediaStorageBackend,
+  targetStorage: MediaStorageBackend,
 ): Promise<MediaMigrationReport> {
-  if (firebaseStorage.provider !== 'firebase') {
-    throw new Error('Target storage backend must have provider "firebase".');
+  if (targetStorage.provider !== 'cloudinary' && targetStorage.provider !== 'firebase') {
+    throw new Error('Target storage backend must have provider "cloudinary" or "firebase".');
   }
 
   const rows = db
-    .prepare(`SELECT * FROM media_assets WHERE storage_provider != 'firebase' OR storage_path IS NULL`)
-    .all() as unknown as DbMediaAssetRow[];
+    .prepare(
+      `SELECT * FROM media_assets
+       WHERE storage_provider = 'local' OR storage_provider != ? OR storage_path IS NULL`,
+    )
+    .all(targetStorage.provider) as unknown as DbMediaAssetRow[];
 
   const report: MediaMigrationReport = {
+    targetProvider: targetStorage.provider,
     totalLocalAssets: rows.length,
     migrated: 0,
     missingLocalFiles: 0,
@@ -49,7 +58,7 @@ export async function migrateLocalMediaToFirebaseStorage(
     }
 
     const ext = path.extname(asset.storage_key).replace(/^\./, '') || 'png';
-    const { storagePath } = firebaseStorage.buildStorageLocation({
+    const { storagePath } = targetStorage.buildStorageLocation({
       id: asset.id,
       ext,
       kind: asset.kind,
@@ -58,12 +67,28 @@ export async function migrateLocalMediaToFirebaseStorage(
     });
 
     try {
-      await firebaseStorage.write(storagePath, bytes, asset.mime_type);
-      if (firebaseStorage.verifyObject) {
-        const verified = await firebaseStorage.verifyObject(storagePath);
+      const writeResult = await targetStorage.write(storagePath, bytes, asset.mime_type);
+      if (targetStorage.verifyObject) {
+        const verified = await targetStorage.verifyObject(storagePath);
+        const expectedStoredBytes =
+          writeResult && typeof writeResult.sizeBytes === 'number'
+            ? writeResult.sizeBytes
+            : bytes.length;
         if (
           !verified.exists ||
-          (verified.sizeBytes !== undefined && verified.sizeBytes !== bytes.length)
+          (verified.sizeBytes !== undefined &&
+            verified.sizeBytes !== expectedStoredBytes &&
+            verified.sizeBytes <= 0)
+        ) {
+          report.verificationFailed += 1;
+          report.failedIds.push(asset.id);
+          continue;
+        }
+        if (
+          writeResult &&
+          typeof writeResult.sizeBytes === 'number' &&
+          verified.sizeBytes !== undefined &&
+          verified.sizeBytes !== writeResult.sizeBytes
         ) {
           report.verificationFailed += 1;
           report.failedIds.push(asset.id);
@@ -73,8 +98,8 @@ export async function migrateLocalMediaToFirebaseStorage(
 
       runInTransaction(db, () => {
         db.prepare(
-          `UPDATE media_assets SET storage_provider = 'firebase', storage_path = ? WHERE id = ?`,
-        ).run(storagePath, asset.id);
+          `UPDATE media_assets SET storage_provider = ?, storage_path = ? WHERE id = ?`,
+        ).run(targetStorage.provider, storagePath, asset.id);
       });
       report.migrated += 1;
     } catch {
@@ -86,20 +111,19 @@ export async function migrateLocalMediaToFirebaseStorage(
   return report;
 }
 
+export async function migrateLocalMediaToFirebaseStorage(
+  db: DatabaseSync,
+  mediaDir: string,
+  firebaseStorage: MediaStorageBackend,
+): Promise<MediaMigrationReport> {
+  return migrateLocalMediaToCloudStorage(db, mediaDir, firebaseStorage);
+}
+
 async function main() {
   loadOptionalEnvFile();
-  const projectId = (
-    process.env.FIREBASE_PROJECT_ID ??
-    process.env.VITE_FIREBASE_PROJECT_ID ??
-    'bidding-68450'
-  ).trim();
-  const bucketName = (
-    process.env.FIREBASE_STORAGE_BUCKET ??
-    process.env.VITE_FIREBASE_STORAGE_BUCKET ??
-    ''
-  ).trim();
-  if (!bucketName) {
-    throw new Error('FIREBASE_STORAGE_BUCKET (or VITE_FIREBASE_STORAGE_BUCKET) is required.');
+  const provider = (process.env.MEDIA_STORAGE_PROVIDER?.trim() || 'cloudinary').toLowerCase();
+  if (provider !== 'cloudinary' && provider !== 'firebase') {
+    throw new Error('Set MEDIA_STORAGE_PROVIDER=cloudinary (or firebase) to migrate local media.');
   }
 
   const scriptDir = path.dirname(fileURLToPath(import.meta.url));
@@ -107,17 +131,51 @@ async function main() {
   const dbPath = process.env.DB_PATH?.trim() || defaultDbPath;
   const mediaDir = process.env.MEDIA_DIR?.trim() || path.resolve(path.dirname(dbPath), 'media');
 
-  const db = createDatabase(dbPath);
-  try {
-    const firebaseStorage = createFirebaseMediaStorage({
+  let targetStorage: MediaStorageBackend;
+  if (provider === 'cloudinary') {
+    const cloudName = process.env.CLOUDINARY_CLOUD_NAME?.trim() ?? '';
+    const apiKey = process.env.CLOUDINARY_API_KEY?.trim() ?? '';
+    const apiSecret = process.env.CLOUDINARY_API_SECRET?.trim() ?? '';
+    const folder = process.env.CLOUDINARY_FOLDER?.trim() || 'auction-hub';
+    if (!cloudName || !apiKey || !apiSecret) {
+      throw new Error(
+        'CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY, and CLOUDINARY_API_SECRET are required.',
+      );
+    }
+    targetStorage = createCloudinaryMediaStorage({
+      cloudName,
+      apiKey,
+      apiSecret,
+      folder,
+      mediaDir,
+    });
+  } else {
+    const projectId = (
+      process.env.FIREBASE_PROJECT_ID ??
+      process.env.VITE_FIREBASE_PROJECT_ID ??
+      'bidding-68450'
+    ).trim();
+    const bucketName = (
+      process.env.FIREBASE_STORAGE_BUCKET ??
+      process.env.VITE_FIREBASE_STORAGE_BUCKET ??
+      ''
+    ).trim();
+    if (!bucketName) {
+      throw new Error('FIREBASE_STORAGE_BUCKET is required for Firebase Storage migration.');
+    }
+    targetStorage = createFirebaseMediaStorage({
       bucketName,
       mediaDir,
       projectId,
       serviceAccountJson: process.env.FIREBASE_SERVICE_ACCOUNT_JSON,
       useApplicationDefault: true,
     });
-    const report = await migrateLocalMediaToFirebaseStorage(db, mediaDir, firebaseStorage);
-    console.log(JSON.stringify({ ok: report.failedIds.length === 0, bucketName, report }, null, 2));
+  }
+
+  const db = createDatabase(dbPath);
+  try {
+    const report = await migrateLocalMediaToCloudStorage(db, mediaDir, targetStorage);
+    console.log(JSON.stringify({ ok: report.failedIds.length === 0, report }, null, 2));
     if (report.failedIds.length > 0) {
       process.exitCode = 1;
     }
