@@ -216,6 +216,11 @@ export interface EventRecord {
   galleryImages?: MediaImageRef[];
   activeStageRound?: number;
   offlineModeActive: boolean;
+  pausedFromStatus?: EventStatus | null;
+  pausedAt?: string | null;
+  runNumber?: number;
+  restartingAt?: string | null;
+  lastRestartedAt?: string | null;
   config: EventConfig;
   createdAt: string;
   updatedAt: string;

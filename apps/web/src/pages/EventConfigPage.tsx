@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { useNavigate, useParams, Link } from 'react-router-dom';
-import { RefreshCw, ShieldAlert, Trash2 } from 'lucide-react';
+import { RefreshCw, RotateCcw, ShieldAlert, Trash2 } from 'lucide-react';
 import type { EventRecord, EventStatus, MediaImageRef } from '@auction-hub/shared';
 import { apiRequest } from '../lib/api';
 import { useAuth } from '../context/AuthContext';
@@ -32,6 +32,9 @@ export function EventConfigPage() {
   const [loadError, setLoadError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [deleteOpen, setDeleteOpen] = useState(false);
+  const [restartOpen, setRestartOpen] = useState(false);
+  const [restartKey, setRestartKey] = useState('');
+  const [restarting, setRestarting] = useState(false);
 
   const loadData = useCallback(async () => {
     if (!eventId) return;
@@ -115,6 +118,35 @@ export function EventConfigPage() {
         title: 'Delete failed',
         message: err instanceof Error ? err.message : undefined,
       });
+    }
+  };
+
+  const handleRestartEvent = async () => {
+    if (!event || restarting) return;
+    setRestarting(true);
+    try {
+      await apiRequest(`/api/events/${event.id}/restart`, {
+        method: 'POST',
+        body: JSON.stringify({
+          confirmAction: true,
+          idempotencyKey: restartKey,
+        }),
+      });
+      setRestartOpen(false);
+      pushToast({
+        tone: 'success',
+        title: 'Event restarted cleanly!',
+        message: 'Previous run archived; rounds, bids, and team credits reset to Round 1.',
+      });
+      await loadData();
+    } catch (err) {
+      pushToast({
+        tone: 'error',
+        title: 'Restart failed',
+        message: err instanceof Error ? err.message : undefined,
+      });
+    } finally {
+      setRestarting(false);
     }
   };
 
@@ -476,14 +508,64 @@ export function EventConfigPage() {
               </div>
             </div>
 
-            <div className="md:col-span-2 flex justify-between items-center gap-2">
-              <Button type="button" variant="danger" size="sm" onClick={() => setDeleteOpen(true)}>
-                <Trash2 className="h-3.5 w-3.5" /> Delete Event
-              </Button>
+            <div className="md:col-span-2 flex flex-wrap justify-between items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                {event.status !== 'CANCELLED' && (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    className="border-warning/60 text-warning hover:bg-warning/10"
+                    loading={restarting}
+                    onClick={() => {
+                      setRestartKey(
+                        `cfg-restart-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+                      );
+                      setRestartOpen(true);
+                    }}
+                  >
+                    <RotateCcw className="h-3.5 w-3.5" /> Restart Event
+                  </Button>
+                )}
+                <Button type="button" variant="danger" size="sm" onClick={() => setDeleteOpen(true)}>
+                  <Trash2 className="h-3.5 w-3.5" /> Delete Event
+                </Button>
+              </div>
               <Button type="submit">Save Configuration</Button>
             </div>
           </form>
         </Card>
+
+        <Modal
+          open={restartOpen}
+          onClose={() => !restarting && setRestartOpen(false)}
+          title="Restart Event & Reset Progress"
+        >
+          <div className="space-y-3 text-sm">
+            <p className="text-text-secondary">
+              Restarting <strong>{event.name}</strong> resets the event to Round 1 (
+              <strong>REGISTRATION OPEN</strong>), clears active auction rounds, bids, and current
+              transactions, and resets all team balances to{' '}
+              <strong>{event.config.startingCredits.toLocaleString()} cr</strong>.
+            </p>
+            <p className="text-xs text-text-secondary">
+              Your event, questions, diagrams, registered teams, and an archived snapshot of the
+              previous run remain preserved.
+            </p>
+            <div className="flex justify-end gap-2 pt-2">
+              <Button
+                variant="outline"
+                disabled={restarting}
+                onClick={() => setRestartOpen(false)}
+              >
+                Cancel
+              </Button>
+              <Button variant="danger" loading={restarting} onClick={handleRestartEvent}>
+                <RotateCcw className="h-3.5 w-3.5" /> Confirm Restart Event
+              </Button>
+            </div>
+          </div>
+        </Modal>
 
         <Modal open={deleteOpen} onClose={() => setDeleteOpen(false)} title="Confirm Event Deletion">
           <p className="text-sm text-text-secondary">

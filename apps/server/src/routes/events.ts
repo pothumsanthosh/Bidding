@@ -17,6 +17,7 @@ import {
   type FirestoreTransaction,
 } from '../db/firestoreTypes.js';
 import { insertElectronicAuction40Pack } from '../data/electronicAuction40.js';
+import { pauseLiveEvent, restartEvent, resumeLiveEvent } from '../engine/auctionService.js';
 import { asyncHandler, requirePortalRole, type AuthenticatedRequest } from '../middleware/auth.js';
 import { getEventAccess, mapEventDoc } from '../middleware/eventAccess.js';
 import { publishEventSync } from '../realtime/eventSync.js';
@@ -57,6 +58,13 @@ const statusUpdateSchema = z.object({
     'COMPLETED',
     'CANCELLED',
   ]),
+});
+
+const restartEventSchema = z.object({
+  confirmAction: z.literal(true, {
+    errorMap: () => ({ message: 'Explicit organizer confirmation is required to restart an event.' }),
+  }),
+  idempotencyKey: z.string().trim().min(8).max(128).optional(),
 });
 
 async function bindEventMediaAssets(
@@ -464,6 +472,11 @@ export function createEventsRouter(db: FirestoreDb, mediaDir?: string, hub?: Rea
         return;
       }
 
+      if (access.event.restartingAt) {
+        res.status(409).json({ error: 'Event restart is currently in progress.' });
+        return;
+      }
+
       if (
         (access.event.status === 'COMPLETED' || access.event.status === 'CANCELLED') &&
         parsed.data.status === 'LIVE'
@@ -471,6 +484,36 @@ export function createEventsRouter(db: FirestoreDb, mediaDir?: string, hub?: Rea
         res.status(400).json({
           error: `Cannot transition a ${access.event.status} event back to LIVE.`,
         });
+        return;
+      }
+
+      if (parsed.data.status === 'PAUSED') {
+        try {
+          const paused = await pauseLiveEvent(db, {
+            event: access.event,
+            actorUserId: req.user!.id,
+            actorRole: access.role ?? 'EVENT_ORGANIZER',
+          });
+          await publishEventSync(db, access.event.id, 'EVENT_PAUSED', hub);
+          res.json({ status: paused.eventStatus, round: paused.round });
+        } catch (err) {
+          res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to pause event.' });
+        }
+        return;
+      }
+
+      if (access.event.status === 'PAUSED' && parsed.data.status === 'LIVE') {
+        try {
+          const resumed = await resumeLiveEvent(db, {
+            event: access.event,
+            actorUserId: req.user!.id,
+            actorRole: access.role ?? 'EVENT_ORGANIZER',
+          });
+          await publishEventSync(db, access.event.id, 'EVENT_RESUMED', hub);
+          res.json({ status: resumed.eventStatus, round: resumed.round });
+        } catch (err) {
+          res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to resume event.' });
+        }
         return;
       }
 
@@ -491,6 +534,57 @@ export function createEventsRouter(db: FirestoreDb, mediaDir?: string, hub?: Rea
       await publishEventSync(db, access.event.id, 'STATUS_CHANGED', hub);
 
       res.json({ status: parsed.data.status });
+    }),
+  );
+
+  router.post(
+    '/:eventId/restart',
+    requirePortalRole('ORGANIZER'),
+    asyncHandler(async (req: AuthenticatedRequest, res) => {
+      const access = await getEventAccess(db, String(req.params.eventId), req.user);
+      if (!access) {
+        res.status(404).json({ error: 'Event not found.' });
+        return;
+      }
+      if (!access.hasPermission('event:lifecycle')) {
+        res.status(403).json({ error: 'Only the owning organizer can restart this event.' });
+        return;
+      }
+
+      const parsed = restartEventSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Confirmation required.' });
+        return;
+      }
+
+      try {
+        const result = await restartEvent(db, {
+          event: access.event,
+          idempotencyKey: parsed.data.idempotencyKey,
+          actorUserId: req.user!.id,
+          actorRole: access.role ?? 'EVENT_ORGANIZER',
+        });
+
+        if (result.duplicate) {
+          res.status(409).json({
+            error: 'Duplicate restart request blocked.',
+            archivedRunId: result.archivedRunId,
+          });
+          return;
+        }
+
+        await publishEventSync(db, access.event.id, 'EVENT_RESTARTED', hub);
+        const refreshed = await getEventAccess(db, access.event.id, req.user);
+        res.json({
+          ok: true,
+          ...result,
+          event: refreshed?.event ?? access.event,
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Failed to restart event.';
+        const statusCode = msg.toLowerCase().includes('in progress') ? 409 : 400;
+        res.status(statusCode).json({ error: msg });
+      }
     }),
   );
 
@@ -523,6 +617,7 @@ export function createEventsRouter(db: FirestoreDb, mediaDir?: string, hub?: Rea
         COLLECTIONS.invitations,
         COLLECTIONS.offlineReconciliations,
         COLLECTIONS.mediaAssets,
+        COLLECTIONS.eventRunArchives,
       ];
 
       const snaps = await Promise.all(

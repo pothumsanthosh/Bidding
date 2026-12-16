@@ -9,13 +9,16 @@ import {
   type AuctionRound,
   type Bid,
   type EventRecord,
+  type EventStatus,
   type RankedBidder,
   type RoundStatus,
 } from '@auction-hub/shared';
 import {
   COLLECTIONS,
+  commitChunkedBatch,
   encodeLockPart,
   type FirestoreDb,
+  type FirestoreDocRef,
   type FirestoreTransaction,
 } from '../db/firestoreTypes.js';
 import { logEventActivityInTx } from '../routes/events.js';
@@ -27,9 +30,18 @@ export class DeadlineExpiredError extends Error {
   }
 }
 
-function assertEventAllowsAuctionOps(event: EventRecord) {
+function assertEventAllowsAuctionOps(
+  event: EventRecord,
+  options: { allowWhenPaused?: boolean } = {},
+) {
   if (event.status === 'COMPLETED' || event.status === 'CANCELLED') {
     throw new Error(`Event is ${event.status}; auction operations are locked.`);
+  }
+  if (event.restartingAt) {
+    throw new Error('Event restart is currently in progress; please wait.');
+  }
+  if (!options.allowWhenPaused && event.status === 'PAUSED') {
+    throw new Error('Auction is currently paused by the organizer.');
   }
 }
 
@@ -484,6 +496,12 @@ export async function startAuctionRound(
     if (liveEventData.status === 'COMPLETED' || liveEventData.status === 'CANCELLED') {
       throw new Error(`Event is ${liveEventData.status}; auction operations are locked.`);
     }
+    if (liveEventData.restartingAt) {
+      throw new Error('Event restart is currently in progress; please wait.');
+    }
+    if (liveEventData.status === 'PAUSED') {
+      throw new Error('Event is paused; resume the auction before opening a new round.');
+    }
 
     const activeUnfinished = roundsSnap.docs.find((d) => d.data()?.status !== 'ROUND_COMPLETED');
     if (activeUnfinished) {
@@ -645,17 +663,33 @@ export async function submitTeamBid(
   }
 
   return db.runTransaction(async (tx) => {
+    const eventRef = db.collection(COLLECTIONS.events).doc(event.id);
     const roundRef = db.collection(COLLECTIONS.auctionRounds).doc(roundId);
     const teamRef = db.collection(COLLECTIONS.teams).doc(teamId);
     const deterministicBidId = `${roundId}_${teamId}`;
     const bidRef = db.collection(COLLECTIONS.bids).doc(deterministicBidId);
 
-    const [roundSnap, teamSnap, bidSnap, legacyBidsSnap] = await Promise.all([
+    const [eventSnap, roundSnap, teamSnap, bidSnap, legacyBidsSnap] = await Promise.all([
+      tx.get(eventRef),
       tx.get(roundRef),
       tx.get(teamRef),
       tx.get(bidRef),
       tx.get(db.collection(COLLECTIONS.bids).where('roundId', '==', roundId)),
     ]);
+
+    const liveEventData = eventSnap.data();
+    if (!eventSnap.exists || !liveEventData) {
+      throw new Error('Event not found.');
+    }
+    if (liveEventData.restartingAt) {
+      throw new Error('Event has been restarted or reset; please refresh your screen.');
+    }
+    if (liveEventData.status === 'PAUSED') {
+      throw new Error('Auction is currently paused by the organizer.');
+    }
+    if (liveEventData.status === 'COMPLETED' || liveEventData.status === 'CANCELLED') {
+      throw new Error(`Event is ${liveEventData.status}; bidding is closed.`);
+    }
 
     const roundRow = roundSnap.data();
     if (!roundSnap.exists || !roundRow || roundRow.eventId !== event.id) {
@@ -753,12 +787,22 @@ export async function lockRoundBids(
 ): Promise<AuctionRound> {
   assertEventAllowsAuctionOps(event);
   return db.runTransaction(async (tx) => {
+    const eventRef = db.collection(COLLECTIONS.events).doc(event.id);
     const roundRef = db.collection(COLLECTIONS.auctionRounds).doc(roundId);
-    const [roundSnap, bidsSnap, teamsSnap] = await Promise.all([
+    const [eventSnap, roundSnap, bidsSnap, teamsSnap] = await Promise.all([
+      tx.get(eventRef),
       tx.get(roundRef),
       tx.get(db.collection(COLLECTIONS.bids).where('roundId', '==', roundId)),
       tx.get(db.collection(COLLECTIONS.teams).where('eventId', '==', event.id)),
     ]);
+
+    const liveEventData = eventSnap.data();
+    if (!eventSnap.exists || !liveEventData || liveEventData.restartingAt) {
+      throw new Error('Event is unavailable or restarting.');
+    }
+    if (liveEventData.status === 'PAUSED') {
+      throw new Error('Auction is currently paused by the organizer.');
+    }
 
     const roundData = roundSnap.data();
     if (!roundSnap.exists || !roundData || roundData.eventId !== event.id) {
@@ -961,11 +1005,21 @@ export async function submitRoundAnswer(
   assertEventAllowsAuctionOps(event);
 
   const txOutcome = await db.runTransaction(async (tx) => {
+    const eventRef = db.collection(COLLECTIONS.events).doc(event.id);
     const roundRef = db.collection(COLLECTIONS.auctionRounds).doc(roundId);
-    const [roundSnap, bidsSnap] = await Promise.all([
+    const [eventSnap, roundSnap, bidsSnap] = await Promise.all([
+      tx.get(eventRef),
       tx.get(roundRef),
       tx.get(db.collection(COLLECTIONS.bids).where('roundId', '==', roundId)),
     ]);
+
+    const liveEventData = eventSnap.data();
+    if (!eventSnap.exists || !liveEventData || liveEventData.restartingAt) {
+      throw new Error('Event is unavailable or restarting.');
+    }
+    if (liveEventData.status === 'PAUSED') {
+      throw new Error('Auction is currently paused by the organizer.');
+    }
 
     const roundData = roundSnap.data();
     if (!roundSnap.exists || !roundData || roundData.eventId !== event.id) {
@@ -1237,7 +1291,13 @@ export async function processExpiredBiddingDeadline(
   event: EventRecord,
   roundId?: string,
 ): Promise<{ processed: boolean; round: AuctionRound | null }> {
-  if (event.status === 'COMPLETED' || event.status === 'CANCELLED' || event.offlineModeActive) {
+  if (
+    event.status === 'COMPLETED' ||
+    event.status === 'CANCELLED' ||
+    event.status === 'PAUSED' ||
+    event.restartingAt ||
+    event.offlineModeActive
+  ) {
     return { processed: false, round: null };
   }
 
@@ -1288,7 +1348,13 @@ export async function processExpiredAnswerDeadline(
   event: EventRecord,
   roundId?: string,
 ): Promise<{ processed: boolean; round: AuctionRound | null }> {
-  if (event.status === 'COMPLETED' || event.status === 'CANCELLED' || event.offlineModeActive) {
+  if (
+    event.status === 'COMPLETED' ||
+    event.status === 'CANCELLED' ||
+    event.status === 'PAUSED' ||
+    event.restartingAt ||
+    event.offlineModeActive
+  ) {
     return { processed: false, round: null };
   }
 
@@ -1341,6 +1407,218 @@ export async function processExpiredAnswerDeadline(
   }
 }
 
+function computeRoundPauseFields(round: AuctionRound, nowMs: number, nowIso: string) {
+  const activeDeadline = round.biddingDeadlineAt ?? round.attemptDeadlineAt;
+  const remainingMs = activeDeadline
+    ? Math.max(0, new Date(activeDeadline).getTime() - nowMs)
+    : null;
+  return {
+    remainingMs,
+    patch: {
+      status: 'PAUSED' as const,
+      pausedFromStatus: round.status,
+      remainingMsOnPause: remainingMs,
+      biddingStartedAt: null,
+      biddingDeadlineAt: null,
+      attemptStartedAt: null,
+      attemptDeadlineAt: null,
+      updatedAt: nowIso,
+    },
+  };
+}
+
+function computeRoundResumeFields(round: AuctionRound, nowMs: number, nowIso: string) {
+  const restoredStatus = round.pausedFromStatus!;
+  let nextBiddingStartedAt: string | null = null;
+  let nextBiddingDeadlineAt: string | null = null;
+  let nextStartedAt: string | null = null;
+  let nextDeadlineAt: string | null = null;
+
+  if (restoredStatus === 'BIDDING_OPEN') {
+    const remainingMs =
+      round.remainingMsOnPause !== null && round.remainingMsOnPause !== undefined
+        ? Math.max(0, round.remainingMsOnPause)
+        : (round.biddingTimeSeconds ?? 45) * 1000;
+    nextBiddingStartedAt = nowIso;
+    nextBiddingDeadlineAt = new Date(nowMs + remainingMs).toISOString();
+  } else if (
+    restoredStatus === 'FIRST_BIDDER_ANSWERING' ||
+    restoredStatus === 'SECOND_BIDDER_ANSWERING'
+  ) {
+    const remainingMs =
+      round.remainingMsOnPause !== null && round.remainingMsOnPause !== undefined
+        ? Math.max(0, round.remainingMsOnPause)
+        : round.answerTimeSeconds * 1000;
+    nextStartedAt = nowIso;
+    nextDeadlineAt = new Date(nowMs + remainingMs).toISOString();
+  }
+
+  return {
+    restoredStatus,
+    patch: {
+      status: restoredStatus,
+      pausedFromStatus: null,
+      remainingMsOnPause: null,
+      biddingStartedAt: nextBiddingStartedAt,
+      biddingDeadlineAt: nextBiddingDeadlineAt,
+      attemptStartedAt: nextStartedAt,
+      attemptDeadlineAt: nextDeadlineAt,
+      updatedAt: nowIso,
+    },
+  };
+}
+
+export async function pauseLiveEvent(
+  db: FirestoreDb,
+  params: {
+    event: EventRecord;
+    actorUserId: string;
+    actorRole: string;
+  },
+): Promise<{ eventStatus: 'PAUSED'; round: AuctionRound | null }> {
+  const { event, actorUserId, actorRole } = params;
+  assertEventAllowsAuctionOps(event);
+
+  return db.runTransaction(async (tx) => {
+    const eventRef = db.collection(COLLECTIONS.events).doc(event.id);
+    const [eventSnap, roundsSnap] = await Promise.all([
+      tx.get(eventRef),
+      tx.get(db.collection(COLLECTIONS.auctionRounds).where('eventId', '==', event.id)),
+    ]);
+
+    const liveEventData = eventSnap.data();
+    if (!eventSnap.exists || !liveEventData) {
+      throw new Error('Event not found.');
+    }
+    if (liveEventData.status === 'COMPLETED' || liveEventData.status === 'CANCELLED') {
+      throw new Error(`Event is ${liveEventData.status}; cannot pause.`);
+    }
+    if (liveEventData.restartingAt) {
+      throw new Error('Event restart is in progress; please wait.');
+    }
+    if (liveEventData.status === 'PAUSED') {
+      throw new Error('Auction is already paused.');
+    }
+
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const activeDoc = roundsSnap.docs
+      .filter((d) => {
+        const st = String(d.data()?.status ?? '');
+        return st !== 'ROUND_COMPLETED' && st !== 'AUCTION_COMPLETED' && st !== 'PAUSED';
+      })
+      .sort((a, b) => Number(b.data()?.roundNumber ?? 0) - Number(a.data()?.roundNumber ?? 0))[0];
+
+    let pausedRound: AuctionRound | null = null;
+    let remainingSecNote = '';
+    if (activeDoc?.data()) {
+      const round = mapRoundDoc(activeDoc.data()!, activeDoc.id);
+      const { remainingMs, patch } = computeRoundPauseFields(round, nowMs, nowIso);
+      tx.update(activeDoc.ref, patch);
+      pausedRound = { ...round, ...patch };
+      if (remainingMs !== null) {
+        remainingSecNote = ` (${Math.ceil(remainingMs / 1000)}s timer frozen)`;
+      }
+    }
+
+    tx.update(eventRef, {
+      status: 'PAUSED',
+      pausedFromStatus: String(liveEventData.status ?? 'LIVE'),
+      pausedAt: nowIso,
+      pausedByUserId: actorUserId,
+      updatedAt: nowIso,
+    });
+
+    logEventActivityInTx(
+      db,
+      tx,
+      event.id,
+      actorUserId,
+      actorRole,
+      'EVENT_PAUSED',
+      `Auction paused by organizer${pausedRound ? ` during Round #${pausedRound.roundNumber}` : ''}${remainingSecNote}.`,
+    );
+
+    return { eventStatus: 'PAUSED', round: pausedRound };
+  });
+}
+
+export async function resumeLiveEvent(
+  db: FirestoreDb,
+  params: {
+    event: EventRecord;
+    actorUserId: string;
+    actorRole: string;
+  },
+): Promise<{ eventStatus: EventStatus; round: AuctionRound | null }> {
+  const { event, actorUserId, actorRole } = params;
+  assertEventAllowsAuctionOps(event, { allowWhenPaused: true });
+  if (event.offlineModeActive) {
+    throw new Error('Exit Manual Offline Mode before resuming the live auction.');
+  }
+
+  return db.runTransaction(async (tx) => {
+    const eventRef = db.collection(COLLECTIONS.events).doc(event.id);
+    const [eventSnap, roundsSnap] = await Promise.all([
+      tx.get(eventRef),
+      tx.get(db.collection(COLLECTIONS.auctionRounds).where('eventId', '==', event.id)),
+    ]);
+
+    const liveEventData = eventSnap.data();
+    if (!eventSnap.exists || !liveEventData) {
+      throw new Error('Event not found.');
+    }
+    if (liveEventData.restartingAt) {
+      throw new Error('Event restart is in progress; please wait.');
+    }
+
+    const pausedRoundDoc = roundsSnap.docs
+      .filter((d) => String(d.data()?.status ?? '') === 'PAUSED')
+      .sort((a, b) => Number(b.data()?.roundNumber ?? 0) - Number(a.data()?.roundNumber ?? 0))[0];
+
+    if (liveEventData.status !== 'PAUSED' && !pausedRoundDoc) {
+      throw new Error('Auction is not currently paused.');
+    }
+
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    let resumedRound: AuctionRound | null = null;
+    if (pausedRoundDoc?.data()) {
+      const round = mapRoundDoc(pausedRoundDoc.data()!, pausedRoundDoc.id);
+      if (round.pausedFromStatus) {
+        const { patch } = computeRoundResumeFields(round, nowMs, nowIso);
+        tx.update(pausedRoundDoc.ref, patch);
+        resumedRound = { ...round, ...patch };
+      }
+    }
+
+    const savedEventStatus = String(liveEventData.pausedFromStatus ?? 'LIVE');
+    const restoredEventStatus = (
+      savedEventStatus && savedEventStatus !== 'PAUSED' ? savedEventStatus : 'LIVE'
+    ) as EventStatus;
+
+    tx.update(eventRef, {
+      status: restoredEventStatus,
+      pausedFromStatus: null,
+      pausedAt: null,
+      pausedByUserId: null,
+      updatedAt: nowIso,
+    });
+
+    logEventActivityInTx(
+      db,
+      tx,
+      event.id,
+      actorUserId,
+      actorRole,
+      'EVENT_RESUMED',
+      `Auction resumed by organizer to ${restoredEventStatus}${resumedRound ? ` (Round #${resumedRound.roundNumber} -> ${resumedRound.status})` : ''}.`,
+    );
+
+    return { eventStatus: restoredEventStatus, round: resumedRound };
+  });
+}
+
 export async function pauseAuctionRound(
   db: FirestoreDb,
   event: EventRecord,
@@ -1351,9 +1629,14 @@ export async function pauseAuctionRound(
   assertEventAllowsAuctionOps(event);
 
   return db.runTransaction(async (tx) => {
+    const eventRef = db.collection(COLLECTIONS.events).doc(event.id);
     const roundRef = db.collection(COLLECTIONS.auctionRounds).doc(roundId);
-    const roundSnap = await tx.get(roundRef);
+    const [eventSnap, roundSnap] = await Promise.all([tx.get(eventRef), tx.get(roundRef)]);
+    const liveEventData = eventSnap.data();
     const roundData = roundSnap.data();
+    if (!eventSnap.exists || !liveEventData) {
+      throw new Error('Event not found.');
+    }
     if (!roundSnap.exists || !roundData || roundData.eventId !== event.id) {
       throw new Error('Round not found.');
     }
@@ -1366,23 +1649,20 @@ export async function pauseAuctionRound(
       throw new Error('Round is already paused.');
     }
 
-    const now = Date.now();
-    const nowIso = new Date(now).toISOString();
-    const activeDeadline = round.biddingDeadlineAt ?? round.attemptDeadlineAt;
-    const remainingMs = activeDeadline
-      ? Math.max(0, new Date(activeDeadline).getTime() - now)
-      : null;
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const { remainingMs, patch } = computeRoundPauseFields(round, nowMs, nowIso);
 
-    tx.update(roundRef, {
-      status: 'PAUSED',
-      pausedFromStatus: round.status,
-      remainingMsOnPause: remainingMs,
-      biddingStartedAt: null,
-      biddingDeadlineAt: null,
-      attemptStartedAt: null,
-      attemptDeadlineAt: null,
-      updatedAt: nowIso,
-    });
+    tx.update(roundRef, patch);
+    if (liveEventData.status !== 'PAUSED') {
+      tx.update(eventRef, {
+        status: 'PAUSED',
+        pausedFromStatus: String(liveEventData.status ?? 'LIVE'),
+        pausedAt: nowIso,
+        pausedByUserId: actorUserId,
+        updatedAt: nowIso,
+      });
+    }
 
     logEventActivityInTx(
       db,
@@ -1396,17 +1676,7 @@ export async function pauseAuctionRound(
       }).`,
     );
 
-    return {
-      ...round,
-      status: 'PAUSED',
-      pausedFromStatus: round.status,
-      remainingMsOnPause: remainingMs,
-      biddingStartedAt: null,
-      biddingDeadlineAt: null,
-      attemptStartedAt: null,
-      attemptDeadlineAt: null,
-      updatedAt: nowIso,
-    };
+    return { ...round, ...patch };
   });
 }
 
@@ -1417,15 +1687,20 @@ export async function resumeAuctionRound(
   actorUserId: string,
   actorRole: string,
 ): Promise<AuctionRound> {
-  assertEventAllowsAuctionOps(event);
+  assertEventAllowsAuctionOps(event, { allowWhenPaused: true });
   if (event.offlineModeActive) {
     throw new Error('Exit Manual Offline Mode before resuming the online round.');
   }
 
   return db.runTransaction(async (tx) => {
+    const eventRef = db.collection(COLLECTIONS.events).doc(event.id);
     const roundRef = db.collection(COLLECTIONS.auctionRounds).doc(roundId);
-    const roundSnap = await tx.get(roundRef);
+    const [eventSnap, roundSnap] = await Promise.all([tx.get(eventRef), tx.get(roundRef)]);
+    const liveEventData = eventSnap.data();
     const roundData = roundSnap.data();
+    if (!eventSnap.exists || !liveEventData) {
+      throw new Error('Event not found.');
+    }
     if (!roundSnap.exists || !roundData || roundData.eventId !== event.id) {
       throw new Error('Round not found.');
     }
@@ -1435,44 +1710,21 @@ export async function resumeAuctionRound(
       throw new Error('Round is not paused or has no saved state to resume.');
     }
 
-    const restoredStatus = round.pausedFromStatus;
-    const now = Date.now();
-    const nowIso = new Date(now).toISOString();
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const { restoredStatus, patch } = computeRoundResumeFields(round, nowMs, nowIso);
 
-    let nextBiddingStartedAt: string | null = null;
-    let nextBiddingDeadlineAt: string | null = null;
-    let nextStartedAt: string | null = null;
-    let nextDeadlineAt: string | null = null;
-
-    if (restoredStatus === 'BIDDING_OPEN') {
-      const remainingMs =
-        round.remainingMsOnPause !== null && round.remainingMsOnPause !== undefined
-          ? Math.max(0, round.remainingMsOnPause)
-          : (round.biddingTimeSeconds ?? 45) * 1000;
-      nextBiddingStartedAt = nowIso;
-      nextBiddingDeadlineAt = new Date(now + remainingMs).toISOString();
-    } else if (
-      restoredStatus === 'FIRST_BIDDER_ANSWERING' ||
-      restoredStatus === 'SECOND_BIDDER_ANSWERING'
-    ) {
-      const remainingMs =
-        round.remainingMsOnPause !== null && round.remainingMsOnPause !== undefined
-          ? Math.max(0, round.remainingMsOnPause)
-          : round.answerTimeSeconds * 1000;
-      nextStartedAt = nowIso;
-      nextDeadlineAt = new Date(now + remainingMs).toISOString();
+    tx.update(roundRef, patch);
+    if (liveEventData.status === 'PAUSED') {
+      const savedEventStatus = String(liveEventData.pausedFromStatus ?? 'LIVE');
+      tx.update(eventRef, {
+        status: savedEventStatus && savedEventStatus !== 'PAUSED' ? savedEventStatus : 'LIVE',
+        pausedFromStatus: null,
+        pausedAt: null,
+        pausedByUserId: null,
+        updatedAt: nowIso,
+      });
     }
-
-    tx.update(roundRef, {
-      status: restoredStatus,
-      pausedFromStatus: null,
-      remainingMsOnPause: null,
-      biddingStartedAt: nextBiddingStartedAt,
-      biddingDeadlineAt: nextBiddingDeadlineAt,
-      attemptStartedAt: nextStartedAt,
-      attemptDeadlineAt: nextDeadlineAt,
-      updatedAt: nowIso,
-    });
 
     logEventActivityInTx(
       db,
@@ -1484,18 +1736,227 @@ export async function resumeAuctionRound(
       `Round #${round.roundNumber} resumed to ${restoredStatus}.`,
     );
 
+    return { ...round, ...patch };
+  });
+}
+
+export async function restartEvent(
+  db: FirestoreDb,
+  params: {
+    event: EventRecord;
+    idempotencyKey?: string;
+    actorUserId: string;
+    actorRole: string;
+  },
+) {
+  const { event, idempotencyKey, actorUserId, actorRole } = params;
+  if (event.status === 'CANCELLED') {
+    throw new Error('Cancelled events cannot be restarted.');
+  }
+
+  const cleanIdemKey = idempotencyKey?.trim() || `restart-${crypto.randomUUID()}`;
+  const eventRef = db.collection(COLLECTIONS.events).doc(event.id);
+  const restartLockRef = db
+    .collection(COLLECTIONS.uniqueLocks)
+    .doc(`restart_${encodeLockPart(`${event.id}_${cleanIdemKey}`)}`);
+
+  const lockOutcome = await db.runTransaction(async (tx) => {
+    const [evSnap, lockSnap] = await Promise.all([tx.get(eventRef), tx.get(restartLockRef)]);
+    if (!evSnap.exists || !evSnap.data()) {
+      throw new Error('Event not found.');
+    }
+    const evData = evSnap.data()!;
+    if (lockSnap.exists) {
+      return { duplicate: true as const, archivedRunId: String(lockSnap.data()?.archivedRunId ?? '') };
+    }
+    if (evData.restartingAt) {
+      const lockAgeMs = Date.now() - new Date(String(evData.restartingAt)).getTime();
+      if (Number.isFinite(lockAgeMs) && lockAgeMs < 30_000) {
+        throw new Error('Event restart is already in progress.');
+      }
+    }
+
+    const nowIso = new Date().toISOString();
+    const currentRunNumber = Number(evData.runNumber ?? 1);
+    const archivedRunId = `arch_${crypto.randomUUID()}`;
+
+    tx.update(eventRef, { restartingAt: nowIso, updatedAt: nowIso });
+    tx.set(restartLockRef, {
+      eventId: event.id,
+      archivedRunId,
+      runNumber: currentRunNumber,
+      actorUserId,
+      createdAt: nowIso,
+    });
+
     return {
-      ...round,
-      status: restoredStatus,
-      pausedFromStatus: null,
-      remainingMsOnPause: null,
-      biddingStartedAt: nextBiddingStartedAt,
-      biddingDeadlineAt: nextBiddingDeadlineAt,
-      attemptStartedAt: nextStartedAt,
-      attemptDeadlineAt: nextDeadlineAt,
-      updatedAt: nowIso,
+      duplicate: false as const,
+      archivedRunId,
+      previousRunNumber: currentRunNumber,
+      previousEventStatus: String(evData.status ?? event.status),
+      nowIso,
     };
   });
+
+  if (lockOutcome.duplicate) {
+    return lockOutcome;
+  }
+
+  const { archivedRunId, previousRunNumber, previousEventStatus, nowIso } = lockOutcome;
+
+  try {
+    const [
+      roundsSnap,
+      bidsSnap,
+      txSnap,
+      snapsSnap,
+      recoverySnap,
+      offlineSnap,
+      questionsSnap,
+      teamsSnap,
+    ] = await Promise.all([
+      db.collection(COLLECTIONS.auctionRounds).where('eventId', '==', event.id).get(),
+      db.collection(COLLECTIONS.bids).where('eventId', '==', event.id).get(),
+      db.collection(COLLECTIONS.transactions).where('eventId', '==', event.id).get(),
+      db.collection(COLLECTIONS.leaderboardSnapshots).where('eventId', '==', event.id).get(),
+      db.collection(COLLECTIONS.recoverySessions).where('eventId', '==', event.id).get(),
+      db.collection(COLLECTIONS.offlineReconciliations).where('eventId', '==', event.id).get(),
+      db.collection(COLLECTIONS.questions).where('eventId', '==', event.id).get(),
+      db.collection(COLLECTIONS.teams).where('eventId', '==', event.id).get(),
+    ]);
+
+    const finalStandings = teamsSnap.docs
+      .map((d) => {
+        const t = d.data()!;
+        return {
+          teamId: d.id,
+          teamName: String(t.name ?? ''),
+          balance: Number(t.balance ?? 0),
+          correctAnswers: Number(t.correctAnswers ?? 0),
+          incorrectAnswers: Number(t.incorrectAnswers ?? 0),
+          recoveryUsed: Number(t.recoveryUsed ?? 0),
+        };
+      })
+      .sort((a, b) => b.balance - a.balance);
+
+    // 1. Persist immutable historical archive BEFORE clearing runtime state
+    const archiveDoc: Record<string, unknown> = {
+      id: archivedRunId,
+      eventId: event.id,
+      runNumber: previousRunNumber,
+      archivedAt: nowIso,
+      archivedByUserId: actorUserId,
+      previousEventStatus,
+      roundsCount: roundsSnap.size,
+      bidsCount: bidsSnap.size,
+      transactionsCount: txSnap.size,
+      finalStandings,
+      rounds: roundsSnap.docs.map((d) => ({ id: d.id, ...(d.data() ?? {}) })),
+      bids: bidsSnap.docs.map((d) => ({ id: d.id, ...(d.data() ?? {}) })),
+      transactions: txSnap.docs.map((d) => ({ id: d.id, ...(d.data() ?? {}) })),
+      leaderboardSnapshots: snapsSnap.docs.map((d) => ({ id: d.id, ...(d.data() ?? {}) })),
+      recoverySessions: recoverySnap.docs.map((d) => ({ id: d.id, ...(d.data() ?? {}) })),
+      offlineReconciliations: offlineSnap.docs.map((d) => ({ id: d.id, ...(d.data() ?? {}) })),
+    };
+
+    await db.collection(COLLECTIONS.eventRunArchives).doc(archivedRunId).set(archiveDoc);
+
+    // 2. Atomically/safely clear active runtime state, reset questions & team starting credits
+    const ops: Array<
+      | { kind: 'set'; ref: FirestoreDocRef; data: Record<string, unknown> }
+      | { kind: 'update'; ref: FirestoreDocRef; data: Record<string, unknown> }
+      | { kind: 'delete'; ref: FirestoreDocRef }
+    > = [];
+
+    for (const snap of [roundsSnap, bidsSnap, txSnap, snapsSnap, recoverySnap, offlineSnap]) {
+      for (const d of snap.docs) {
+        ops.push({ kind: 'delete', ref: d.ref });
+      }
+    }
+
+    for (const qDoc of questionsSnap.docs) {
+      ops.push({
+        kind: 'update',
+        ref: qDoc.ref,
+        data: {
+          usedInRoundId: null,
+          skippedAt: null,
+          skippedInStage: null,
+        },
+      });
+    }
+
+    const startingCredits = Number(event.config.startingCredits ?? 0);
+    for (const tDoc of teamsSnap.docs) {
+      ops.push({
+        kind: 'update',
+        ref: tDoc.ref,
+        data: {
+          balance: startingCredits,
+          correctAnswers: 0,
+          incorrectAnswers: 0,
+          recoveryUsed: 0,
+          updatedAt: nowIso,
+        },
+      });
+    }
+
+    const nextRunNumber = previousRunNumber + 1;
+    ops.push({
+      kind: 'update',
+      ref: eventRef,
+      data: {
+        status: 'REGISTRATION_OPEN',
+        activeStageRound: 1,
+        offlineModeActive: false,
+        pausedFromStatus: null,
+        pausedAt: null,
+        pausedByUserId: null,
+        restartingAt: null,
+        lastRestartedAt: nowIso,
+        runNumber: nextRunNumber,
+        updatedAt: nowIso,
+      },
+    });
+
+    const actId = `act_${crypto.randomUUID()}`;
+    ops.push({
+      kind: 'set',
+      ref: db.collection(COLLECTIONS.eventActivities).doc(actId),
+      data: {
+        id: actId,
+        eventId: event.id,
+        actorUserId,
+        actorRole,
+        type: 'EVENT_RESTARTED',
+        message: `Event restarted cleanly by organizer (Run #${previousRunNumber} archived: ${roundsSnap.size} round(s), ${bidsSnap.size} bid(s), ${txSnap.size} transaction(s); all teams reset to ${startingCredits.toLocaleString()} cr).`,
+        metadata: {
+          archivedRunId,
+          previousRunNumber,
+          nextRunNumber,
+        },
+        createdAt: nowIso,
+      },
+    });
+
+    await commitChunkedBatch(db, ops);
+
+    return {
+      duplicate: false as const,
+      eventId: event.id,
+      archivedRunId,
+      previousRunNumber,
+      runNumber: nextRunNumber,
+      archivedCounts: {
+        rounds: roundsSnap.size,
+        bids: bidsSnap.size,
+        transactions: txSnap.size,
+      },
+    };
+  } catch (err) {
+    await eventRef.update({ restartingAt: null }).catch(() => {});
+    throw err;
+  }
 }
 
 export async function revealRoundAnswer(
@@ -2756,6 +3217,9 @@ export async function processAllExpiredDeadlines(
     const evSnap = await db.collection(COLLECTIONS.events).doc(eventId).get();
     const evData = evSnap.data();
     if (!evSnap.exists || !evData) continue;
+    if (evData.status === 'PAUSED' || evData.status === 'COMPLETED' || evData.status === 'CANCELLED' || evData.restartingAt) {
+      continue;
+    }
 
     let orgName = evData.organizationName as string | undefined;
     if (!orgName && typeof evData.organizationId === 'string') {

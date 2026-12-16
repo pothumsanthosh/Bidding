@@ -81,6 +81,7 @@ export const COLLECTIONS = {
   transactions: 'transactions',
   leaderboardSnapshots: 'leaderboardSnapshots',
   eventActivities: 'eventActivities',
+  eventRunArchives: 'eventRunArchives',
   invitations: 'invitations',
   offlineReconciliations: 'offlineReconciliations',
   mediaAssets: 'mediaAssets',

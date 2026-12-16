@@ -35,6 +35,22 @@ interface HistoryResponse {
     entries: Array<{ teamId: string; amount: number; reason: string; externalSlipRef: string }>;
     createdAt: string;
   }>;
+  runArchives?: Array<{
+    id: string;
+    runNumber: number;
+    archivedAt: string;
+    previousEventStatus: string;
+    roundsCount: number;
+    bidsCount: number;
+    transactionsCount: number;
+    finalStandings: Array<{
+      teamId: string;
+      teamName: string;
+      balance: number;
+      correctAnswers: number;
+      incorrectAnswers: number;
+    }>;
+  }>;
 }
 
 export function EventHistoryPage() {
@@ -154,6 +170,44 @@ export function EventHistoryPage() {
           </Card>
 
           <div className="space-y-6">
+            {data.runArchives && data.runArchives.length > 0 && (
+              <Card className="space-y-3 border-accent/35">
+                <h2 className="font-display text-lg font-bold flex items-center gap-2">
+                  <History className="h-5 w-5 text-accent" />
+                  Previous Archived Runs ({data.runArchives.length})
+                </h2>
+                <div className="space-y-2.5">
+                  {data.runArchives.map((arch) => (
+                    <div
+                      key={arch.id}
+                      className="rounded-xl bg-bg-secondary p-3 border border-border text-xs space-y-2"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <Badge tone="accent">Run #{arch.runNumber}</Badge>
+                        <span className="text-text-secondary">
+                          {new Date(arch.archivedAt).toLocaleString()}
+                        </span>
+                      </div>
+                      <p className="text-text-secondary">
+                        Status before restart: <strong>{arch.previousEventStatus}</strong> •{' '}
+                        {arch.roundsCount} round(s), {arch.bidsCount} bid(s), {arch.transactionsCount}{' '}
+                        ledger tx
+                      </p>
+                      {arch.finalStandings.length > 0 && (
+                        <div className="flex flex-wrap gap-1.5">
+                          {arch.finalStandings.map((s, idx) => (
+                            <Badge key={s.teamId} tone="neutral">
+                              #{idx + 1} {s.teamName}: {s.balance.toLocaleString()} cr
+                            </Badge>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </Card>
+            )}
+
             {data.offlineBatches.length > 0 && (
               <Card className="space-y-3">
                 <h2 className="font-display text-lg font-bold flex items-center gap-2">

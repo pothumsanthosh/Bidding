@@ -11,6 +11,9 @@ export interface EventSyncPayload {
   authorizedUids: string[];
   revision: number;
   lastReason: string;
+  eventStatus: string;
+  runNumber: number;
+  restartingAt: string | null;
   currentRoundId: string | null;
   roundStatus: string | null;
   biddingDeadlineAt: string | null;
@@ -79,6 +82,9 @@ export async function publishEventSync(
     authorizedUids: Array.from(authorizedUids),
     revision: prevRev + 1,
     lastReason: reason,
+    eventStatus: String(event.status ?? 'DRAFT'),
+    runNumber: Number(event.runNumber ?? 1),
+    restartingAt: (event.restartingAt ?? null) as string | null,
     currentRoundId: currentRound ? String(currentRound.id) : null,
     roundStatus: currentRound ? String(currentRound.status ?? '') : null,
     biddingDeadlineAt:

@@ -163,6 +163,9 @@ export function LiveAuctionRoomPage() {
   const [skipConfirmQuestionId, setSkipConfirmQuestionId] = useState<string | null>(null);
   const [endTurnConfirmOpen, setEndTurnConfirmOpen] = useState(false);
   const [endEventConfirmOpen, setEndEventConfirmOpen] = useState(false);
+  const [restartModalOpen, setRestartModalOpen] = useState(false);
+  const [restartIdempotencyKey, setRestartIdempotencyKey] = useState('');
+  const [restartingEvent, setRestartingEvent] = useState(false);
 
   // Organizer Manual Bonus quick modal state
   const [manualBonusOpen, setManualBonusOpen] = useState(false);
@@ -176,6 +179,7 @@ export function LiveAuctionRoomPage() {
   const [bidAmount, setBidAmount] = useState<number>(100);
   const [textAnswer, setTextAnswer] = useState('');
   const lastRoundIdRef = useRef<string | null>(null);
+  const lastRunNumberRef = useRef<number | null>(null);
   const timeoutCheckKeyRef = useRef<string | null>(null);
   const biddingTimeoutCheckKeyRef = useRef<string | null>(null);
 
@@ -191,6 +195,17 @@ export function LiveAuctionRoomPage() {
       const data = await apiRequest<LiveStateResponse>(`/api/events/${eventId}/live/state`);
       setLoadError(null);
       setState(data);
+
+      const incomingRun = Number(data.event.runNumber ?? 1);
+      if (lastRunNumberRef.current !== null && incomingRun !== lastRunNumberRef.current) {
+        lastRoundIdRef.current = null;
+        timeoutCheckKeyRef.current = null;
+        biddingTimeoutCheckKeyRef.current = null;
+        setTextAnswer('');
+        setLastWinRoundId(null);
+        setBidAmount(data.event.config.levels[0]?.openingBid ?? 100);
+      }
+      lastRunNumberRef.current = incomingRun;
 
       if (data.currentRound && data.currentRound.id !== lastRoundIdRef.current) {
         lastRoundIdRef.current = data.currentRound.id;
@@ -438,6 +453,44 @@ export function LiveAuctionRoomPage() {
   const { event, currentRound, teams } = state;
   const step = event.config.bidMultiple || 100;
   const eventLocked = event.status === 'COMPLETED' || event.status === 'CANCELLED';
+  const isRestarting = Boolean(restartingEvent || event.restartingAt);
+  const isAuctionPaused = event.status === 'PAUSED' || currentRound?.status === 'PAUSED';
+
+  const handleRestartEvent = async () => {
+    if (!eventId || restartingEvent) return;
+    setRestartingEvent(true);
+    try {
+      await apiRequest(`/api/events/${eventId}/restart`, {
+        method: 'POST',
+        body: JSON.stringify({
+          confirmAction: true,
+          idempotencyKey: restartIdempotencyKey,
+        }),
+      });
+      setRestartModalOpen(false);
+      lastRoundIdRef.current = null;
+      timeoutCheckKeyRef.current = null;
+      biddingTimeoutCheckKeyRef.current = null;
+      setTextAnswer('');
+      setLastWinRoundId(null);
+      setNewCategory('ALL');
+      setSelectedQuestionId('');
+      pushToast({
+        tone: 'success',
+        title: 'Event restarted cleanly!',
+        message: 'Previous run was archived and all teams were restored to starting credits.',
+      });
+      await loadState();
+    } catch (err) {
+      pushToast({
+        tone: 'error',
+        title: 'Event restart failed',
+        message: err instanceof Error ? err.message : undefined,
+      });
+    } finally {
+      setRestartingEvent(false);
+    }
+  };
 
   return (
     <AppShell userSummary={user}>
@@ -447,17 +500,63 @@ export function LiveAuctionRoomPage() {
           <div className="flex items-center gap-3 flex-wrap">
             <StatusPulse
               label={
-                event.offlineModeActive
-                  ? 'MANUAL OFFLINE MODE'
-                  : event.status.replace(/_/g, ' ')
+                isRestarting
+                  ? 'RESTARTING'
+                  : event.offlineModeActive
+                    ? 'MANUAL OFFLINE MODE'
+                    : isAuctionPaused
+                      ? 'PAUSED'
+                      : event.status.replace(/_/g, ' ')
               }
-              tone={event.offlineModeActive ? 'warning' : event.status === 'LIVE' ? 'success' : 'accent'}
+              tone={
+                isRestarting || isAuctionPaused || event.offlineModeActive
+                  ? 'warning'
+                  : event.status === 'LIVE'
+                    ? 'success'
+                    : 'accent'
+              }
             />
             <h1 className="font-display font-bold text-lg">{event.name}</h1>
             {state.myRole && <Badge tone="violet">{state.myRole.replace(/_/g, ' ')}</Badge>}
           </div>
 
           <div className="flex items-center gap-2 flex-wrap">
+            {isOperator && !eventLocked && (
+              isAuctionPaused ? (
+                <Button
+                  size="sm"
+                  loading={submitting}
+                  disabled={event.offlineModeActive || isRestarting}
+                  onClick={() =>
+                    void runAction(
+                      'resume',
+                      undefined,
+                      'Auction resumed cleanly — countdown restored!',
+                    )
+                  }
+                  className="whitespace-nowrap shrink-0"
+                >
+                  <Play className="h-3.5 w-3.5" /> Resume Auction
+                </Button>
+              ) : (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  loading={submitting}
+                  disabled={isRestarting}
+                  onClick={() =>
+                    void runAction(
+                      'pause',
+                      undefined,
+                      'Auction paused by organizer — bidding & timers frozen.',
+                    )
+                  }
+                  className="border-warning/60 text-warning hover:bg-warning/10 whitespace-nowrap shrink-0"
+                >
+                  <Pause className="h-3.5 w-3.5" /> Pause Auction
+                </Button>
+              )
+            )}
             <ConnectionStatusBanner
               status={conn.status}
               checking={conn.checking}
@@ -625,18 +724,27 @@ export function LiveAuctionRoomPage() {
                 )}
               </div>
 
-              {currentRound?.status === 'PAUSED' && (
-                <div className="rounded-xl bg-warning/10 border border-warning/35 p-4 text-xs text-warning space-y-1">
-                  <p className="font-bold">Round Paused</p>
+              {(isRestarting || isAuctionPaused) && (
+                <div className="rounded-xl bg-warning/15 border border-warning/45 p-4 text-xs text-warning space-y-1">
+                  <p className="font-bold text-sm flex items-center gap-2">
+                    <Pause className="h-4 w-4" />
+                    {isRestarting ? 'RESTARTING EVENT...' : 'Auction Paused by Organizer'}
+                  </p>
                   <p>
-                    Saved state: <strong>{currentRound.pausedFromStatus?.replace(/_/g, ' ') ?? 'Active'}</strong>
-                    {currentRound.remainingMsOnPause !== null &&
-                    currentRound.remainingMsOnPause !== undefined
-                      ? ` • ${Math.ceil(currentRound.remainingMsOnPause / 1000)}s ${
-                          currentRound.pausedFromStatus === 'BIDDING_OPEN' ? 'bidding' : 'answer'
-                        } timer preserved`
-                      : ''}
-                    .
+                    {isRestarting
+                      ? 'Resetting live rounds, timers, and team balances to initial starting credits.'
+                      : currentRound
+                        ? `Saved state: ${
+                            (currentRound.pausedFromStatus ?? currentRound.status).replace(/_/g, ' ')
+                          }${
+                            currentRound.remainingMsOnPause !== null &&
+                            currentRound.remainingMsOnPause !== undefined
+                              ? ` • ${Math.ceil(currentRound.remainingMsOnPause / 1000)}s ${
+                                  currentRound.pausedFromStatus === 'BIDDING_OPEN' ? 'bidding' : 'answer'
+                                } timer frozen`
+                              : ''
+                          }. Bidding and progression are locked until resumed.`
+                        : 'Live bidding and round progression are paused until resumed by the organizer.'}
                   </p>
                 </div>
               )}
@@ -728,7 +836,11 @@ export function LiveAuctionRoomPage() {
                       </div>
                       <Button
                         loading={submitting}
-                        disabled={Boolean(currentRound.biddingDeadlineAt && biddingSecondsLeft === 0)}
+                        disabled={
+                          isAuctionPaused ||
+                          isRestarting ||
+                          Boolean(currentRound.biddingDeadlineAt && biddingSecondsLeft === 0)
+                        }
                         className="whitespace-nowrap"
                         onClick={() =>
                           runAction(
@@ -744,7 +856,11 @@ export function LiveAuctionRoomPage() {
                         <Button
                           variant="outline"
                           loading={submitting}
-                          disabled={Boolean(currentRound.biddingDeadlineAt && biddingSecondsLeft === 0)}
+                          disabled={
+                            isAuctionPaused ||
+                            isRestarting ||
+                            Boolean(currentRound.biddingDeadlineAt && biddingSecondsLeft === 0)
+                          }
                           onClick={() =>
                             runAction(
                               `rounds/${currentRound.id}/bids`,
@@ -855,6 +971,8 @@ export function LiveAuctionRoomPage() {
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                       {currentRound.question.options.map((opt) => {
                         const canTeamLeadAnswer =
+                          !isAuctionPaused &&
+                          !isRestarting &&
                           activeBidder?.teamId === myTeam?.id &&
                           state.myRole === 'TEAM_LEAD' &&
                           secondsLeft > 0;
@@ -1234,7 +1352,10 @@ export function LiveAuctionRoomPage() {
                                 className="w-full"
                                 loading={submitting}
                                 disabled={
-                                  !selectedQuestion || selectedQuestion.status !== 'AVAILABLE'
+                                  isAuctionPaused ||
+                                  isRestarting ||
+                                  !selectedQuestion ||
+                                  selectedQuestion.status !== 'AVAILABLE'
                                 }
                                 onClick={() =>
                                   runAction(
@@ -1269,7 +1390,7 @@ export function LiveAuctionRoomPage() {
                               <Button
                                 className="w-full"
                                 loading={submitting}
-                                disabled={availableFilteredCount === 0}
+                                disabled={isAuctionPaused || isRestarting || availableFilteredCount === 0}
                                 onClick={() =>
                                   runAction(
                                     'rounds',
@@ -1294,20 +1415,22 @@ export function LiveAuctionRoomPage() {
                       )}
 
                       {/* Active Turn Flow Actions */}
-                      {currentRound?.status === 'PAUSED' && (
+                      {isAuctionPaused && (
                         <Button
                           className="w-full"
                           loading={submitting}
-                          disabled={event.offlineModeActive}
+                          disabled={event.offlineModeActive || isRestarting}
                           onClick={() =>
                             runAction(
-                              `rounds/${currentRound.id}/resume`,
+                              currentRound?.status === 'PAUSED'
+                                ? `rounds/${currentRound.id}/resume`
+                                : 'resume',
                               undefined,
-                              'Round resumed cleanly!',
+                              'Auction resumed cleanly!',
                             )
                           }
                         >
-                          <Play className="h-4 w-4" /> Resume Round
+                          <Play className="h-4 w-4" /> Resume Auction
                         </Button>
                       )}
 
@@ -1486,7 +1609,49 @@ export function LiveAuctionRoomPage() {
                       >
                         <Square className="h-3.5 w-3.5" /> End Event
                       </Button>
+
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        className="w-full border-danger/50 text-danger hover:bg-danger/10"
+                        loading={restartingEvent}
+                        onClick={() => {
+                          setRestartIdempotencyKey(
+                            `restart-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+                          );
+                          setRestartModalOpen(true);
+                        }}
+                      >
+                        <RotateCcw className="h-3.5 w-3.5" /> Restart Event
+                      </Button>
                     </div>
+                  </Card>
+                )}
+
+                {event.status === 'COMPLETED' && (
+                  <Card className="space-y-3 border-danger/40">
+                    <h2 className="font-display font-bold text-sm text-danger flex items-center gap-2">
+                      <RotateCcw className="h-4 w-4" />
+                      Re-run Completed Event
+                    </h2>
+                    <p className="text-xs text-text-secondary">
+                      Archive this completed run and reset rounds, bids, and team credits back to
+                      starting values without deleting questions or teams.
+                    </p>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      className="w-full border-danger/50 text-danger hover:bg-danger/10"
+                      loading={restartingEvent}
+                      onClick={() => {
+                        setRestartIdempotencyKey(
+                          `restart-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+                        );
+                        setRestartModalOpen(true);
+                      }}
+                    >
+                      <RotateCcw className="h-3.5 w-3.5" /> Restart Event
+                    </Button>
                   </Card>
                 )}
               </>
@@ -1897,6 +2062,45 @@ export function LiveAuctionRoomPage() {
               }}
             >
               Confirm End Event
+            </Button>
+          </div>
+        </div>
+      </Modal>
+
+      <Modal
+        open={restartModalOpen}
+        onClose={() => !restartingEvent && setRestartModalOpen(false)}
+        title="Restart Event & Reset Progress?"
+      >
+        <div className="space-y-4 text-sm">
+          <div className="rounded-xl bg-danger/10 border border-danger/35 p-3 text-xs text-danger space-y-1">
+            <p className="font-bold">Resets Live Auction Progress</p>
+            <p>
+              Restarting <strong>{event.name}</strong> clears all current rounds, live bids, active
+              timers, and current ledger transactions, and restores all teams to{' '}
+              <strong>{event.config.startingCredits.toLocaleString()} cr</strong> from Round 1.
+            </p>
+          </div>
+          <p className="text-xs text-text-secondary">
+            Preserved automatically: previous-run history is archived in Event History, and your event
+            name, code, questions, circuit diagrams, levels, and team registrations stay intact.
+          </p>
+          <div className="flex justify-end gap-2">
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={restartingEvent}
+              onClick={() => setRestartModalOpen(false)}
+            >
+              Cancel
+            </Button>
+            <Button
+              size="sm"
+              variant="danger"
+              loading={restartingEvent}
+              onClick={handleRestartEvent}
+            >
+              <RotateCcw className="h-3.5 w-3.5" /> Confirm Restart Event
             </Button>
           </div>
         </div>

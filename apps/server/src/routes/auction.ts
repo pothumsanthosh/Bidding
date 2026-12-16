@@ -22,10 +22,12 @@ import {
   lockRoundBids,
   mapRoundDoc,
   pauseAuctionRound,
+  pauseLiveEvent,
   processExpiredAnswerDeadline,
   processExpiredBiddingDeadline,
   resolveRecoveryAnswer,
   resumeAuctionRound,
+  resumeLiveEvent,
   revealRoundAnswer,
   revealRoundBids,
   revealRoundQuestion,
@@ -461,6 +463,54 @@ export function createAuctionRouter(db: FirestoreDb, hub?: RealtimeHub) {
         res.json(result);
       } catch (err) {
         res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to complete round.' });
+      }
+    }),
+  );
+
+  router.post(
+    '/pause',
+    requirePortalRole('ORGANIZER'),
+    asyncHandler(async (req: AuthenticatedRequest, res) => {
+      const eventId = String(req.params.eventId);
+      const access = await getEventAccess(db, eventId, req.user);
+      if (!access || !access.hasPermission('event:operate_auction')) {
+        res.status(403).json({ error: 'Auctioneer permissions required.' });
+        return;
+      }
+      try {
+        const result = await pauseLiveEvent(db, {
+          event: access.event,
+          actorUserId: req.user!.id,
+          actorRole: access.role ?? 'EVENT_ORGANIZER',
+        });
+        await broadcast(eventId, 'EVENT_PAUSED');
+        res.json({ ok: true, ...result });
+      } catch (err) {
+        res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to pause auction.' });
+      }
+    }),
+  );
+
+  router.post(
+    '/resume',
+    requirePortalRole('ORGANIZER'),
+    asyncHandler(async (req: AuthenticatedRequest, res) => {
+      const eventId = String(req.params.eventId);
+      const access = await getEventAccess(db, eventId, req.user);
+      if (!access || !access.hasPermission('event:operate_auction')) {
+        res.status(403).json({ error: 'Auctioneer permissions required.' });
+        return;
+      }
+      try {
+        const result = await resumeLiveEvent(db, {
+          event: access.event,
+          actorUserId: req.user!.id,
+          actorRole: access.role ?? 'EVENT_ORGANIZER',
+        });
+        await broadcast(eventId, 'EVENT_RESUMED');
+        res.json({ ok: true, ...result });
+      } catch (err) {
+        res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to resume auction.' });
       }
     }),
   );

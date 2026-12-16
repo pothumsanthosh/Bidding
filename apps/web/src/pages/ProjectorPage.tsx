@@ -12,6 +12,7 @@ import {
   Lock,
   Maximize2,
   Minimize2,
+  Pause,
   RefreshCw,
   Trophy,
 } from 'lucide-react';
@@ -213,6 +214,8 @@ export function ProjectorPage() {
   }
 
   const { event, currentRound } = state;
+  const isAuctionPaused = event.status === 'PAUSED' || currentRound?.status === 'PAUSED';
+  const isRestarting = Boolean(event.restartingAt);
   const stageNum = event.activeStageRound ?? 1;
   const stageLevel = event.config.levels[stageNum - 1];
   const stageBadgeText = stageLevel ? `Round ${stageNum} – ${stageLevel.label}` : `Round ${stageNum}`;
@@ -293,8 +296,12 @@ export function ProjectorPage() {
       <header className="relative z-10 flex flex-wrap items-center justify-between gap-4 border-b border-white/10 pb-4">
         <div className="space-y-1.5">
           <div className="flex items-center gap-2.5 flex-wrap">
-            <Badge tone="success">
-              {event.status === 'LIVE' ? (
+            <Badge tone={isRestarting || isAuctionPaused ? 'warning' : 'success'}>
+              {isRestarting ? (
+                'RESTARTING'
+              ) : isAuctionPaused ? (
+                'PAUSED'
+              ) : event.status === 'LIVE' ? (
                 <StatusPulse label="LIVE ARENA PROJECTOR" />
               ) : (
                 event.status.replace(/_/g, ' ')
@@ -346,6 +353,36 @@ export function ProjectorPage() {
           </div>
         </div>
       </header>
+
+      {/* Prominent Paused / Restarting Stage Banner */}
+      {(isRestarting || isAuctionPaused) && (
+        <div className="relative z-10 rounded-2xl border-2 border-warning/60 bg-warning/15 px-6 py-4 flex flex-wrap items-center justify-between gap-4 shadow-lg">
+          <div className="flex items-center gap-3">
+            <div className="h-11 w-11 rounded-xl bg-warning/25 border border-warning/50 flex items-center justify-center shrink-0">
+              <Pause className="h-6 w-6 text-warning" />
+            </div>
+            <div>
+              <p className="font-display text-lg sm:text-xl font-extrabold uppercase tracking-wider text-warning">
+                {isRestarting ? 'RESTARTING EVENT' : 'AUCTION PAUSED BY ORGANIZER'}
+              </p>
+              <p className="text-xs sm:text-sm text-[#F4F7FC]/85">
+                {isRestarting
+                  ? 'Resetting live rounds, countdowns, and balances back to the starting round...'
+                  : 'Bidding, timers, and round progression are frozen until the organizer resumes.'}
+              </p>
+            </div>
+          </div>
+          {currentRound?.status === 'PAUSED' &&
+            typeof currentRound.remainingMsOnPause === 'number' && (
+              <Badge tone="warning">
+                <Clock className="h-3.5 w-3.5" />
+                <span className="font-mono font-bold text-sm">
+                  Timer Frozen: {Math.max(0, Math.ceil(currentRound.remainingMsOnPause / 1000))}s
+                </span>
+              </Badge>
+            )}
+        </div>
+      )}
 
       {/* Main Projector Grid */}
       <div

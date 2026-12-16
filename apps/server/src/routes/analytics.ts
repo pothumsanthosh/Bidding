@@ -102,10 +102,11 @@ export function createAnalyticsRouter(db: FirestoreDb) {
         return;
       }
 
-      const [roundsSnap, activitiesSnap, offlineSnap] = await Promise.all([
+      const [roundsSnap, activitiesSnap, offlineSnap, archivesSnap] = await Promise.all([
         db.collection(COLLECTIONS.auctionRounds).where('eventId', '==', eventId).get(),
         db.collection(COLLECTIONS.eventActivities).where('eventId', '==', eventId).get(),
         db.collection(COLLECTIONS.offlineReconciliations).where('eventId', '==', eventId).get(),
+        db.collection(COLLECTIONS.eventRunArchives).where('eventId', '==', eventId).get(),
       ]);
 
       const isOperator = access.hasPermission('event:operate_auction');
@@ -159,11 +160,37 @@ export function createAnalyticsRouter(db: FirestoreDb) {
         })
         .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
 
+      const runArchives = archivesSnap.docs
+        .map((d) => {
+          const a = d.data()!;
+          const rawStandings = Array.isArray(a.finalStandings)
+            ? (a.finalStandings as Array<Record<string, unknown>>)
+            : [];
+          return {
+            id: d.id,
+            runNumber: Number(a.runNumber ?? 1),
+            archivedAt: String(a.archivedAt ?? ''),
+            previousEventStatus: String(a.previousEventStatus ?? ''),
+            roundsCount: Number(a.roundsCount ?? 0),
+            bidsCount: Number(a.bidsCount ?? 0),
+            transactionsCount: Number(a.transactionsCount ?? 0),
+            finalStandings: rawStandings.map((s) => ({
+              teamId: String(s.teamId ?? ''),
+              teamName: String(s.teamName ?? ''),
+              balance: Number(s.balance ?? 0),
+              correctAnswers: Number(s.correctAnswers ?? 0),
+              incorrectAnswers: Number(s.incorrectAnswers ?? 0),
+            })),
+          };
+        })
+        .sort((a, b) => b.runNumber - a.runNumber);
+
       res.json({
         event: access.event,
         rounds,
         activities,
         offlineBatches,
+        runArchives,
       });
     }),
   );
