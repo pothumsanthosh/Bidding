@@ -4,6 +4,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { loginSchema, signupSchema } from '@auction-hub/shared';
 import { z } from 'zod';
 import { hashPassword, signToken, verifyPassword } from '../auth/crypto.js';
+import type { FirebaseTokenVerifier } from '../auth/firebaseAdmin.js';
 import { queryOne, runInTransaction } from '../db/schema.js';
 import {
   createRateLimiter,
@@ -21,7 +22,53 @@ const updateProfileSchema = z.object({
   newPassword: z.string().min(8).optional(),
 });
 
-export function createAuthRouter(db: DatabaseSync, jwtSecret: string) {
+const firebaseAuthSchema = z.object({
+  idToken: z.string().trim().min(10),
+  expectedPortal: z.enum(['CREATOR', 'ORGANIZER', 'USER']).optional(),
+  portalRole: z.enum(['CREATOR', 'ORGANIZER', 'USER']).optional(),
+  displayName: z.string().trim().min(2).max(60).optional(),
+  organizationName: z.string().trim().min(2).max(80).optional(),
+  organizationType: z
+    .enum(['INDIVIDUAL', 'COLLEGE', 'UNIVERSITY', 'CLUB', 'ASSOCIATION', 'COMPANY'])
+    .optional(),
+});
+
+function createDefaultWorkspaceForUser(
+  db: DatabaseSync,
+  input: {
+    userId: string;
+    displayName: string;
+    organizationName?: string;
+    organizationType?: string;
+    now: string;
+  },
+) {
+  const orgLabel = input.organizationName ?? `${input.displayName}'s Workspace`;
+  const slugBase = orgLabel
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/(^-|-$)/g, '')
+    .slice(0, 40);
+  const slug = `${slugBase || 'org'}-${crypto.randomBytes(3).toString('hex')}`;
+
+  db.prepare(
+    `INSERT INTO organizations (id, name, slug, type, owner_user_id, created_at)
+     VALUES (?, ?, ?, ?, ?, ?)`,
+  ).run(
+    `org_${crypto.randomUUID()}`,
+    orgLabel,
+    slug,
+    input.organizationType ?? 'INDIVIDUAL',
+    input.userId,
+    input.now,
+  );
+}
+
+export function createAuthRouter(
+  db: DatabaseSync,
+  jwtSecret: string,
+  verifyFirebaseToken?: FirebaseTokenVerifier,
+) {
   const router = Router();
   const authLimiter = createRateLimiter({ windowMs: 60_000, maxRequests: 30 });
 
@@ -68,25 +115,13 @@ export function createAuthRouter(db: DatabaseSync, jwtSecret: string) {
       ).run(userId, normalizedEmail, hashPassword(password), displayName, portalRole, now, now);
 
       if (portalRole === 'ORGANIZER' || organizationName) {
-        const orgLabel = organizationName ?? `${displayName}'s Workspace`;
-        const slugBase = orgLabel
-          .toLowerCase()
-          .replace(/[^a-z0-9]+/g, '-')
-          .replace(/(^-|-$)/g, '')
-          .slice(0, 40);
-        const slug = `${slugBase || 'org'}-${crypto.randomBytes(3).toString('hex')}`;
-
-        db.prepare(
-          `INSERT INTO organizations (id, name, slug, type, owner_user_id, created_at)
-           VALUES (?, ?, ?, ?, ?, ?)`,
-        ).run(
-          `org_${crypto.randomUUID()}`,
-          orgLabel,
-          slug,
-          organizationType ?? 'INDIVIDUAL',
+        createDefaultWorkspaceForUser(db, {
           userId,
+          displayName,
+          organizationName,
+          organizationType,
           now,
-        );
+        });
       }
     });
 
@@ -117,6 +152,10 @@ export function createAuthRouter(db: DatabaseSync, jwtSecret: string) {
       | undefined;
 
     if (!row || !verifyPassword(parsed.data.password, row.password_hash)) {
+      console.warn('[AUCTION HUB][auth/login] rejected invalid credentials', {
+        expectedPortal: parsed.data.expectedPortal ?? 'ANY',
+        hasUserRow: Boolean(row),
+      });
       res.status(401).json({ error: 'Invalid email or password.' });
       return;
     }
@@ -139,6 +178,156 @@ export function createAuthRouter(db: DatabaseSync, jwtSecret: string) {
       jwtSecret,
     );
 
+    res.json({ token, user });
+  });
+
+  router.post('/firebase', authLimiter, async (req, res) => {
+    if (!verifyFirebaseToken) {
+      res.status(503).json({ error: 'Firebase Authentication is not configured on this server.' });
+      return;
+    }
+
+    const parsed = firebaseAuthSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Valid Firebase ID token is required.' });
+      return;
+    }
+
+    let claims;
+    try {
+      claims = await verifyFirebaseToken(parsed.data.idToken);
+    } catch (err) {
+      console.warn('[AUCTION HUB][auth/firebase] Firebase ID token verification failed', {
+        expectedPortal: parsed.data.expectedPortal ?? 'ANY',
+        reason: err instanceof Error ? err.message : 'unknown',
+      });
+      res.status(401).json({ error: 'Invalid or expired Firebase authentication token.' });
+      return;
+    }
+
+    const normalizedEmail = claims.email.trim().toLowerCase();
+    const now = new Date().toISOString();
+
+    type UserDbRow = Parameters<typeof mapUserRow>[0] & { firebase_uid?: string | null };
+    let row = queryOne<UserDbRow>(db, `SELECT * FROM users WHERE firebase_uid = ?`, claims.uid);
+
+    if (!row) {
+      const byEmail = queryOne<UserDbRow>(db, `SELECT * FROM users WHERE LOWER(email) = ?`, normalizedEmail);
+      if (byEmail) {
+        if (byEmail.platform_role === 'CREATOR' && byEmail.firebase_uid !== claims.uid) {
+          res.status(403).json({
+            error: 'Creator account must be linked using the backend Creator initializer.',
+          });
+          return;
+        }
+        if (byEmail.firebase_uid && byEmail.firebase_uid !== claims.uid) {
+          res.status(409).json({
+            error: 'This email is already linked to a different Firebase credential.',
+          });
+          return;
+        }
+        if (!claims.emailVerified) {
+          res.status(403).json({
+            error: 'Verify your email in Firebase before linking to an existing AUCTION HUB account.',
+          });
+          return;
+        }
+        db.prepare(`UPDATE users SET firebase_uid = ?, updated_at = ? WHERE id = ?`).run(
+          claims.uid,
+          now,
+          byEmail.id,
+        );
+        row = queryOne<UserDbRow>(db, `SELECT * FROM users WHERE id = ?`, byEmail.id);
+      } else {
+        const settings = db
+          .prepare(`SELECT allow_public_signup FROM platform_settings WHERE id = 'default'`)
+          .get() as { allow_public_signup: number } | undefined;
+        if (settings && !settings.allow_public_signup) {
+          res.status(403).json({
+            error: 'Public registration is currently disabled by the platform owner.',
+          });
+          return;
+        }
+
+        const requestedRole = parsed.data.portalRole ?? parsed.data.expectedPortal ?? 'USER';
+        if (requestedRole === 'CREATOR') {
+          res.status(403).json({
+            error: 'The Creator (Platform Owner) account is restricted and cannot be self-registered.',
+          });
+          return;
+        }
+
+        const newUserId = `usr_${crypto.randomUUID()}`;
+        const displayName =
+          parsed.data.displayName || claims.displayName || normalizedEmail.split('@')[0] || 'Participant';
+        // Store a non-loginable random scrypt hash so password auth remains closed unless configured
+        const unreachableHash = hashPassword(crypto.randomBytes(32).toString('hex'));
+
+        runInTransaction(db, () => {
+          db.prepare(
+            `INSERT INTO users (id, email, password_hash, firebase_uid, display_name, avatar_url, platform_role, status, preferred_theme, reduced_motion, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, 'ACTIVE', 'dark', 0, ?, ?)`,
+          ).run(
+            newUserId,
+            normalizedEmail,
+            unreachableHash,
+            claims.uid,
+            displayName,
+            claims.picture ?? null,
+            requestedRole,
+            now,
+            now,
+          );
+
+          if (requestedRole === 'ORGANIZER' || parsed.data.organizationName) {
+            createDefaultWorkspaceForUser(db, {
+              userId: newUserId,
+              displayName,
+              organizationName: parsed.data.organizationName,
+              organizationType: parsed.data.organizationType,
+              now,
+            });
+          }
+        });
+
+        row = queryOne<UserDbRow>(db, `SELECT * FROM users WHERE id = ?`, newUserId);
+      }
+    }
+
+    if (!row) {
+      res.status(500).json({ error: 'Unable to load authenticated user profile.' });
+      return;
+    }
+
+    if (row.status === 'SUSPENDED') {
+      res.status(403).json({ error: 'Account is suspended. Please contact a Creator administrator.' });
+      return;
+    }
+
+    const user = mapUserRow(row);
+    if (
+      user.platformRole === 'CREATOR' &&
+      claims.signInProvider &&
+      claims.signInProvider !== 'password'
+    ) {
+      res.status(403).json({
+        error:
+          'Creator accounts cannot sign in with Google or third-party providers. Use email and password on /creator/login.',
+      });
+      return;
+    }
+
+    if (parsed.data.expectedPortal && user.platformRole !== parsed.data.expectedPortal) {
+      res.status(403).json({
+        error: `This account is registered for the ${user.platformRole} portal. Please sign in via the ${user.platformRole} portal.`,
+      });
+      return;
+    }
+
+    const token = signToken(
+      { sub: user.id, email: user.email, platformRole: user.platformRole },
+      jwtSecret,
+    );
     res.json({ token, user });
   });
 

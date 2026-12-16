@@ -4,6 +4,7 @@ import { Gavel, Lock, User as UserIcon } from 'lucide-react';
 import type { Organization, PlatformRole } from '@auction-hub/shared';
 import { useAuth } from '../context/AuthContext';
 import { useTheme } from '../context/ThemeContext';
+import { isFirebaseConfigured } from '../lib/firebase';
 import { getPortalHome, getPortalLabel } from '../lib/portal';
 import { Badge, Button, Card, Input, Select, useToast } from '../components/ui/Primitives';
 
@@ -11,7 +12,7 @@ const DEMO_ACCOUNTS_ENABLED =
   !import.meta.env.PROD && import.meta.env.VITE_DISABLE_DEMO_ACCOUNTS !== 'true';
 
 export function LoginPage({ portal }: { portal?: PlatformRole }) {
-  const { login } = useAuth();
+  const { login, loginWithGoogle } = useAuth();
   const { branding } = useTheme();
   const { pushToast } = useToast();
   const navigate = useNavigate();
@@ -20,6 +21,21 @@ export function LoginPage({ portal }: { portal?: PlatformRole }) {
   const [password, setPassword] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+
+  const handleGoogleLogin = async () => {
+    if (!loginWithGoogle) return;
+    setError(null);
+    setSubmitting(true);
+    try {
+      const loggedIn = await loginWithGoogle(portal);
+      pushToast({ tone: 'success', title: `Signed in to ${getPortalLabel(loggedIn.platformRole)}` });
+      navigate(getPortalHome(loggedIn.platformRole));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Google sign-in failed');
+    } finally {
+      setSubmitting(false);
+    }
+  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -89,6 +105,17 @@ export function LoginPage({ portal }: { portal?: PlatformRole }) {
             <Lock className="h-4 w-4" />
             Sign In
           </Button>
+          {isFirebaseConfigured() && portal !== 'CREATOR' && loginWithGoogle && (
+            <Button
+              type="button"
+              variant="secondary"
+              className="w-full"
+              disabled={submitting}
+              onClick={handleGoogleLogin}
+            >
+              Continue with Google (Firebase)
+            </Button>
+          )}
         </form>
 
         {DEMO_ACCOUNTS_ENABLED && (

@@ -1,5 +1,5 @@
 import type { MediaAssetKind, MediaAssetRecord } from '@auction-hub/shared';
-import { apiRequest, getAuthToken } from './api';
+import { apiRequest, getAuthToken, resolveApiUrl } from './api';
 
 export const ALLOWED_IMAGE_MIME_TYPES = ['image/jpeg', 'image/png', 'image/webp'] as const;
 export const MAX_IMAGE_FILE_BYTES = 5 * 1024 * 1024; // 5 MB
@@ -122,7 +122,7 @@ export function uploadMediaFile(
     if (typeof options.focalY === 'number') params.set('focalY', String(Math.round(options.focalY)));
 
     const xhr = new XMLHttpRequest();
-    xhr.open('POST', `/api/media/upload?${params.toString()}`, true);
+    xhr.open('POST', resolveApiUrl(`/api/media/upload?${params.toString()}`), true);
     const token = getAuthToken();
     if (token) {
       xhr.setRequestHeader('Authorization', `Bearer ${token}`);

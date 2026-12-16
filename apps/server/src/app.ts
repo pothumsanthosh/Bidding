@@ -4,6 +4,7 @@ import express from 'express';
 import cors from 'cors';
 import type { DatabaseSync } from 'node:sqlite';
 import { attachUser } from './middleware/auth.js';
+import type { FirebaseTokenVerifier } from './auth/firebaseAdmin.js';
 import { createAuthRouter } from './routes/auth.js';
 import { createPublicRouter } from './routes/public.js';
 import { createOrganizationsRouter } from './routes/organizations.js';
@@ -16,6 +17,7 @@ import { createAuctionRouter } from './routes/auction.js';
 import { createCreditsRouter } from './routes/credits.js';
 import { createAnalyticsRouter } from './routes/analytics.js';
 import { createMediaRouter } from './routes/media.js';
+import type { TrustProxySetting } from './config.js';
 import type { RealtimeHub } from './realtime/hub.js';
 
 export interface AppContext {
@@ -23,16 +25,20 @@ export interface AppContext {
   jwtSecret: string;
   hub?: RealtimeHub;
   mediaDir?: string;
+  corsOrigins?: string[] | true;
+  trustProxy?: TrustProxySetting;
+  verifyFirebaseToken?: FirebaseTokenVerifier;
 }
 
 export function createApp(ctx: AppContext) {
   const app = express();
+  app.set('trust proxy', ctx.trustProxy ?? false);
   const mediaDir =
     ctx.mediaDir ??
     (ctx.db as unknown as { __mediaDir?: string }).__mediaDir ??
     process.env.MEDIA_DIR ??
     path.join(os.tmpdir(), `auction-hub-media-${process.pid}`);
-  app.use(cors({ origin: true, credentials: true }));
+  app.use(cors({ origin: ctx.corsOrigins ?? true, credentials: true }));
   app.use(express.json({ limit: '2mb' }));
   app.use(attachUser(ctx.db, ctx.jwtSecret));
 
@@ -66,7 +72,7 @@ export function createApp(ctx: AppContext) {
     });
   });
 
-  app.use('/api/auth', createAuthRouter(ctx.db, ctx.jwtSecret));
+  app.use('/api/auth', createAuthRouter(ctx.db, ctx.jwtSecret, ctx.verifyFirebaseToken));
   app.use('/api/public', createPublicRouter(ctx.db));
   app.use('/api/organizations', createOrganizationsRouter(ctx.db));
   app.use('/api/dashboard', createDashboardRouter(ctx.db));

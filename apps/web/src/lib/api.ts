@@ -49,6 +49,26 @@ function notifyConnectivity(online: boolean) {
   }
 }
 
+const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL ?? '').trim().replace(/\/+$/, '');
+const WS_BASE_URL = (import.meta.env.VITE_WS_BASE_URL ?? '').trim().replace(/\/+$/, '');
+
+export function resolveApiUrl(path: string): string {
+  if (!path.startsWith('/')) return path;
+  return API_BASE_URL ? `${API_BASE_URL}${path}` : path;
+}
+
+export function resolveWsUrl(pathWithQuery: string): string {
+  if (WS_BASE_URL) {
+    return `${WS_BASE_URL}${pathWithQuery}`;
+  }
+  if (API_BASE_URL) {
+    const wsOrigin = API_BASE_URL.replace(/^https:/i, 'wss:').replace(/^http:/i, 'ws:');
+    return `${wsOrigin}${pathWithQuery}`;
+  }
+  const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+  return `${protocol}//${window.location.host}${pathWithQuery}`;
+}
+
 export async function apiRequest<T>(
   path: string,
   options: RequestInit & { idempotencyKey?: string } = {},
@@ -67,7 +87,7 @@ export async function apiRequest<T>(
 
   let response: Response;
   try {
-    response = await fetch(path, { ...options, headers });
+    response = await fetch(resolveApiUrl(path), { ...options, headers });
     notifyConnectivity(true);
   } catch (err) {
     notifyConnectivity(false);

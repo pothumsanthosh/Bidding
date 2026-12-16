@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { ImageOff, RefreshCw, ZoomIn, ZoomOut, X } from 'lucide-react';
-import { getAuthToken } from '../../lib/api';
+import { getAuthToken, resolveApiUrl } from '../../lib/api';
 
 interface AuthorizedImageProps {
   src: string | null | undefined;
@@ -54,7 +54,7 @@ export function AuthorizedImage({
     setLoading(true);
     setErrorMsg(null);
 
-    fetch(src, {
+    fetch(resolveApiUrl(src), {
       headers: token ? { Authorization: `Bearer ${token}` } : {},
     })
       .then(async (res) => {

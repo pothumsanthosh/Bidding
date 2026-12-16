@@ -1,5 +1,35 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import path from 'node:path';
+
+export function loadOptionalEnvFile(cwd: string = process.cwd()): void {
+  const candidates = [
+    path.resolve(cwd, '.env'),
+    path.resolve(cwd, '..', '..', '.env'),
+  ];
+  for (const envPath of candidates) {
+    if (!fs.existsSync(envPath)) continue;
+    const raw = fs.readFileSync(envPath, 'utf8');
+    for (const line of raw.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith('#')) continue;
+      const eqIdx = trimmed.indexOf('=');
+      if (eqIdx <= 0) continue;
+      const key = trimmed.slice(0, eqIdx).trim();
+      let value = trimmed.slice(eqIdx + 1).trim();
+      if (
+        (value.startsWith('"') && value.endsWith('"')) ||
+        (value.startsWith("'") && value.endsWith("'"))
+      ) {
+        value = value.slice(1, -1);
+      }
+      if (process.env[key] === undefined) {
+        process.env[key] = value;
+      }
+    }
+    break;
+  }
+}
 
 export const INSECURE_PLACEHOLDER_SECRETS = new Set([
   'auction-hub-dev-secret-change-in-prod',
@@ -14,6 +44,42 @@ export interface BootstrapCreatorConfig {
   displayName: string;
 }
 
+export type TrustProxySetting = boolean | number | string | string[];
+
+export function parseTrustProxy(
+  rawValue: string | undefined,
+  isProduction: boolean,
+): TrustProxySetting {
+  const trimmed = rawValue?.trim() ?? '';
+  if (!trimmed) {
+    // In production behind a reverse proxy, trust 1 immediate proxy hop rather than arbitrary proxies.
+    return isProduction ? 1 : false;
+  }
+
+  const lower = trimmed.toLowerCase();
+  if (lower === 'true') {
+    throw new Error(
+      'FATAL: TRUST_PROXY=true blindly trusts arbitrary proxy headers and is prohibited. Use a hop count (e.g. 1), "loopback", "uniquelocal", or trusted IP/CIDR subnets.',
+    );
+  }
+  if (lower === 'false' || trimmed === '0') {
+    return false;
+  }
+  if (/^\d+$/.test(trimmed)) {
+    const hops = Number(trimmed);
+    if (hops < 1 || hops > 10) {
+      throw new Error(`Invalid TRUST_PROXY hop count (${trimmed}); expected 1-10.`);
+    }
+    return hops;
+  }
+
+  const parts = trimmed
+    .split(',')
+    .map((part) => part.trim())
+    .filter(Boolean);
+  return parts.length === 1 ? parts[0]! : parts;
+}
+
 export interface ServerConfig {
   nodeEnv: string;
   isProduction: boolean;
@@ -24,6 +90,10 @@ export interface ServerConfig {
   usedEphemeralJwtSecret: boolean;
   seedDemoData: boolean;
   bootstrapCreator?: BootstrapCreatorConfig;
+  corsOrigins: string[] | true;
+  trustProxy: TrustProxySetting;
+  firebaseProjectId?: string;
+  firebaseServiceAccountJson?: string;
 }
 
 /**
@@ -99,6 +169,20 @@ export function resolveServerConfig(
     };
   }
 
+  const rawCorsOrigin = env.CORS_ORIGIN?.trim() ?? '';
+  const corsOrigins = rawCorsOrigin
+    ? rawCorsOrigin
+        .split(',')
+        .map((origin) => origin.trim())
+        .filter(Boolean)
+    : (true as const);
+
+  const trustProxy = parseTrustProxy(env.TRUST_PROXY, isProduction);
+
+  const firebaseProjectId =
+    env.FIREBASE_PROJECT_ID?.trim() || env.VITE_FIREBASE_PROJECT_ID?.trim() || undefined;
+  const firebaseServiceAccountJson = env.FIREBASE_SERVICE_ACCOUNT_JSON?.trim() || undefined;
+
   return {
     nodeEnv,
     isProduction,
@@ -109,5 +193,9 @@ export function resolveServerConfig(
     usedEphemeralJwtSecret,
     seedDemoData,
     bootstrapCreator,
+    corsOrigins,
+    trustProxy,
+    firebaseProjectId,
+    firebaseServiceAccountJson,
   };
 }

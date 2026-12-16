@@ -55,8 +55,8 @@ export function seedInitialData(db: DatabaseSync, mediaDir?: string, options?: S
     }
 
     const existingCreator = db
-      .prepare(`SELECT id FROM users WHERE email = 'creator@auctionhub.io'`)
-      .get() as { id: string } | undefined;
+      .prepare(`SELECT id, firebase_uid FROM users WHERE platform_role = 'CREATOR' LIMIT 1`)
+      .get() as { id: string; firebase_uid: string | null } | undefined;
 
     if (existingCreator) {
       // Ensure Creator is Platform Owner only and Organizer owns seeded IETE organization & event
@@ -64,7 +64,11 @@ export function seedInitialData(db: DatabaseSync, mediaDir?: string, options?: S
         .prepare(`SELECT id FROM users WHERE email = 'organizer@college.edu'`)
         .get() as { id: string } | undefined;
       if (existingOrganizer) {
-        db.prepare(`UPDATE users SET display_name = 'Platform Owner' WHERE id = ?`).run(existingCreator.id);
+        if (!existingCreator.firebase_uid) {
+          db.prepare(`UPDATE users SET display_name = 'Platform Owner' WHERE id = ?`).run(
+            existingCreator.id,
+          );
+        }
         db.prepare(`UPDATE organizations SET owner_user_id = ? WHERE id = 'org_iete_forum'`).run(
           existingOrganizer.id,
         );

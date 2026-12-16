@@ -16,7 +16,7 @@ import {
   Trophy,
 } from 'lucide-react';
 import type { AuctionRound, EventRecord, MediaImageRef, QuestionType } from '@auction-hub/shared';
-import { apiRequest } from '../lib/api';
+import { apiRequest, resolveWsUrl } from '../lib/api';
 import { getPortalPrefix } from '../lib/portal';
 import { useAuth } from '../context/AuthContext';
 import { Badge, Button, Card, StatusPulse } from '../components/ui/Primitives';
@@ -102,8 +102,7 @@ export function ProjectorPage() {
     const timer = window.setInterval(() => void loadState(), 3500);
     if (!eventId) return () => window.clearInterval(timer);
 
-    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const ws = new WebSocket(`${protocol}//${window.location.host}/ws?eventId=${eventId}`);
+    const ws = new WebSocket(resolveWsUrl(`/ws?eventId=${eventId}`));
     ws.onmessage = () => void loadState();
 
     return () => {

@@ -1,6 +1,19 @@
 import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
+import {
+  createUserWithEmailAndPassword,
+  signInWithEmailAndPassword,
+  signInWithPopup,
+  signOut,
+} from 'firebase/auth';
 import type { Organization, PlatformRole, PlatformSettings, User } from '@auction-hub/shared';
-import { apiRequest, getAuthToken, setAuthToken } from '../lib/api';
+import { apiRequest, ApiError, getAuthToken, setAuthToken } from '../lib/api';
+import {
+  createGoogleProvider,
+  getFirebaseAuth,
+  getFirebaseProjectId,
+  initFirebaseAnalytics,
+  trackAnalyticsEvent,
+} from '../lib/firebase';
 import { useTheme } from './ThemeContext';
 
 interface AuthContextValue {
@@ -8,6 +21,7 @@ interface AuthContextValue {
   organizations: Organization[];
   loading: boolean;
   login: (email: string, password: string, expectedPortal?: PlatformRole) => Promise<User>;
+  loginWithGoogle?: (expectedPortal?: PlatformRole) => Promise<User>;
   signup: (input: {
     email: string;
     password: string;
@@ -73,19 +87,104 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     void refreshMe();
+    void initFirebaseAnalytics();
   }, [refreshMe]);
 
-  const login = async (email: string, password: string, expectedPortal?: PlatformRole) => {
-    const res = await apiRequest<{ token: string; user: User }>('/api/auth/login', {
-      method: 'POST',
-      body: JSON.stringify({ email, password, expectedPortal }),
-    });
+  const establishSession = async (res: { token: string; user: User }) => {
     setAuthToken(res.token);
     setUser(res.user);
     setTheme(res.user.preferredTheme);
     setReducedMotion(res.user.reducedMotion);
     await refreshMe();
     return res.user;
+  };
+
+  const login = async (email: string, password: string, expectedPortal?: PlatformRole) => {
+    const normalizedEmail = email.trim().toLowerCase();
+    const fbAuth = getFirebaseAuth();
+
+    // Creator login uses Firebase Email/Password authentication directly
+    if (expectedPortal === 'CREATOR' && fbAuth) {
+      const projectId = getFirebaseProjectId();
+      try {
+        console.info('[AUCTION HUB][Auth] Creator sign-in via Firebase Email/Password', {
+          projectId,
+          portal: expectedPortal,
+        });
+        const cred = await signInWithEmailAndPassword(fbAuth, normalizedEmail, password);
+        const idToken = await cred.user.getIdToken();
+        const res = await apiRequest<{ token: string; user: User }>('/api/auth/firebase', {
+          method: 'POST',
+          body: JSON.stringify({ idToken, expectedPortal: 'CREATOR' }),
+        });
+        trackAnalyticsEvent('login', { method: 'firebase_password', role: res.user.platformRole });
+        return establishSession(res);
+      } catch (err) {
+        const fbCode = (err as { code?: string })?.code;
+        console.warn('[AUCTION HUB][Auth] Creator Firebase login failed', {
+          projectId,
+          errorCode: fbCode ?? (err instanceof ApiError ? `HTTP_${err.status}` : 'unknown'),
+        });
+
+        // Allow local unlinked dev seed demo login ONLY if Firebase Email/Password provider is not enabled yet
+        // or the unlinked seed placeholder email is used in non-production development.
+        if (
+          import.meta.env.DEV &&
+          (fbCode === 'auth/operation-not-allowed' || normalizedEmail === 'creator@auctionhub.io')
+        ) {
+          const res = await apiRequest<{ token: string; user: User }>('/api/auth/login', {
+            method: 'POST',
+            body: JSON.stringify({ email: normalizedEmail, password, expectedPortal }),
+          });
+          trackAnalyticsEvent('login', { method: 'password', role: res.user.platformRole });
+          return establishSession(res);
+        }
+
+        if (fbCode === 'auth/invalid-credential' || fbCode === 'auth/wrong-password' || fbCode === 'auth/user-not-found') {
+          throw new Error(
+            `Firebase rejected the Creator credentials (${fbCode}) for project "${projectId}". Re-run "npm run init:creator -- --reset-password" and sign in with that exact password.`,
+          );
+        }
+        throw err;
+      }
+    }
+
+    try {
+      const res = await apiRequest<{ token: string; user: User }>('/api/auth/login', {
+        method: 'POST',
+        body: JSON.stringify({ email: normalizedEmail, password, expectedPortal }),
+      });
+      trackAnalyticsEvent('login', { method: 'password', role: res.user.platformRole });
+      return establishSession(res);
+    } catch (err) {
+      // Fall back to Firebase Email/Password for accounts created via Firebase Auth
+      if (fbAuth && err instanceof ApiError && err.status === 401) {
+        const cred = await signInWithEmailAndPassword(fbAuth, normalizedEmail, password);
+        const idToken = await cred.user.getIdToken();
+        const res = await apiRequest<{ token: string; user: User }>('/api/auth/firebase', {
+          method: 'POST',
+          body: JSON.stringify({ idToken, expectedPortal }),
+        });
+        trackAnalyticsEvent('login', { method: 'firebase_password', role: res.user.platformRole });
+        return establishSession(res);
+      }
+      throw err;
+    }
+  };
+
+  const loginWithGoogle = async (expectedPortal?: PlatformRole) => {
+    const fbAuth = getFirebaseAuth();
+    if (!fbAuth) {
+      throw new Error('Firebase Authentication is not configured.');
+    }
+    const cred = await signInWithPopup(fbAuth, createGoogleProvider());
+    const idToken = await cred.user.getIdToken();
+    const res = await apiRequest<{ token: string; user: User }>('/api/auth/firebase', {
+      method: 'POST',
+      body: JSON.stringify({ idToken, expectedPortal }),
+    });
+    trackAnalyticsEvent('login', { method: 'google', role: res.user.platformRole });
+    return establishSession(res);
   };
 
   const signup = async (input: {
@@ -96,17 +195,45 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     organizationName?: string;
     organizationType?: Organization['type'];
   }) => {
+    const fbAuth = getFirebaseAuth();
+    if (fbAuth && input.portalRole !== 'CREATOR') {
+      try {
+        const cred = await createUserWithEmailAndPassword(fbAuth, input.email, input.password);
+        const idToken = await cred.user.getIdToken();
+        const res = await apiRequest<{ token: string; user: User }>('/api/auth/firebase', {
+          method: 'POST',
+          body: JSON.stringify({
+            idToken,
+            portalRole: input.portalRole,
+            displayName: input.displayName,
+            organizationName: input.organizationName,
+            organizationType: input.organizationType,
+          }),
+        });
+        trackAnalyticsEvent('sign_up', { method: 'firebase', role: res.user.platformRole });
+        return establishSession(res);
+      } catch (err) {
+        const code = (err as { code?: string })?.code;
+        // If Email/Password provider isn't enabled yet in Firebase Console, fall back to server signup
+        if (code !== 'auth/operation-not-allowed') {
+          throw err;
+        }
+      }
+    }
+
     const res = await apiRequest<{ token: string; user: User }>('/api/auth/signup', {
       method: 'POST',
       body: JSON.stringify(input),
     });
-    setAuthToken(res.token);
-    setUser(res.user);
-    await refreshMe();
-    return res.user;
+    trackAnalyticsEvent('sign_up', { method: 'password', role: res.user.platformRole });
+    return establishSession(res);
   };
 
   const logout = () => {
+    const fbAuth = getFirebaseAuth();
+    if (fbAuth) {
+      void signOut(fbAuth).catch(() => {});
+    }
     setAuthToken(null);
     setUser(null);
     setOrganizations([]);
@@ -132,7 +259,17 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   return (
     <AuthContext.Provider
-      value={{ user, organizations, loading, login, signup, logout, refreshMe, updateProfile }}
+      value={{
+        user,
+        organizations,
+        loading,
+        login,
+        loginWithGoogle,
+        signup,
+        logout,
+        refreshMe,
+        updateProfile,
+      }}
     >
       {children}
     </AuthContext.Provider>

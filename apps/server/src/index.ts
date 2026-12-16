@@ -1,10 +1,13 @@
 import http from 'node:http';
-import { resolveServerConfig } from './config.js';
+import { loadOptionalEnvFile, resolveServerConfig } from './config.js';
+import { createFirebaseIdTokenVerifier } from './auth/firebaseAdmin.js';
 import { createDatabase } from './db/schema.js';
 import { seedInitialData } from './db/seed.js';
 import { createApp } from './app.js';
 import { RealtimeHub } from './realtime/hub.js';
 import { processAllExpiredDeadlines } from './engine/auctionService.js';
+
+loadOptionalEnvFile();
 
 let config;
 try {
@@ -26,8 +29,21 @@ seedInitialData(db, config.mediaDir, {
   bootstrapCreator: config.bootstrapCreator,
 });
 
+const verifyFirebaseToken = createFirebaseIdTokenVerifier({
+  projectId: config.firebaseProjectId,
+  serviceAccountJson: config.firebaseServiceAccountJson,
+});
+
 const hub = new RealtimeHub();
-const app = createApp({ db, jwtSecret: config.jwtSecret, hub, mediaDir: config.mediaDir });
+const app = createApp({
+  db,
+  jwtSecret: config.jwtSecret,
+  hub,
+  mediaDir: config.mediaDir,
+  corsOrigins: config.corsOrigins,
+  trustProxy: config.trustProxy,
+  verifyFirebaseToken,
+});
 const server = http.createServer(app);
 hub.attach(server);
 

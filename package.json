@@ -14,7 +14,8 @@
     "build": "npm --workspace=packages/shared run build && npm --workspace=apps/server run build && npm --workspace=apps/web run build",
     "test": "vitest run",
     "test:watch": "vitest",
-    "typecheck": "npm --workspace=packages/shared run typecheck && npm --workspace=apps/server run typecheck && npm --workspace=apps/web run typecheck"
+    "typecheck": "npm --workspace=packages/shared run typecheck && npm --workspace=apps/server run typecheck && npm --workspace=apps/web run typecheck",
+    "init:creator": "npm --workspace=apps/server run init:creator --"
   },
   "devDependencies": {
     "concurrently": "^9.1.2",

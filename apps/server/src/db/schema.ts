@@ -19,6 +19,7 @@ CREATE TABLE IF NOT EXISTS users (
   id TEXT PRIMARY KEY,
   email TEXT NOT NULL UNIQUE,
   password_hash TEXT NOT NULL,
+  firebase_uid TEXT,
   display_name TEXT NOT NULL,
   avatar_url TEXT,
   platform_role TEXT NOT NULL DEFAULT 'USER',
@@ -326,6 +327,7 @@ export function createDatabase(dbPath: string): DatabaseSync {
       db.exec(`ALTER TABLE ${table} ADD COLUMN ${ddl};`);
     }
   };
+  ensureColumn('users', 'firebase_uid', 'firebase_uid TEXT');
   ensureColumn('events', 'active_stage_round', 'active_stage_round INTEGER NOT NULL DEFAULT 1');
   ensureColumn('events', 'cover_url', 'cover_url TEXT');
   ensureColumn('events', 'poster_url', 'poster_url TEXT');
@@ -346,6 +348,40 @@ export function createDatabase(dbPath: string): DatabaseSync {
     UPDATE event_members SET role = 'TEAM_LEAD' WHERE role = 'TEAM_CAPTAIN';
     UPDATE team_members SET role = 'TEAM_LEAD' WHERE role = 'TEAM_CAPTAIN';
     DELETE FROM event_members WHERE role = 'EVENT_CREATOR';
+  `);
+
+  // Non-destructively reconcile any legacy duplicate CREATOR rows before creating single-Creator unique index
+  const legacyCreators = db
+    .prepare(
+      `SELECT id FROM users
+       WHERE platform_role = 'CREATOR'
+       ORDER BY
+         CASE WHEN firebase_uid IS NOT NULL THEN 0 ELSE 1 END,
+         CASE WHEN id IN ('usr_platform_owner', 'usr_creator_main') THEN 0 ELSE 1 END,
+         created_at ASC`,
+    )
+    .all() as Array<{ id: string }>;
+
+  if (legacyCreators.length > 1) {
+    for (const extra of legacyCreators.slice(1)) {
+      const ownsWorkspace = Boolean(
+        db.prepare(`SELECT 1 FROM organizations WHERE owner_user_id = ? LIMIT 1`).get(extra.id) ||
+          db.prepare(`SELECT 1 FROM events WHERE owner_user_id = ? LIMIT 1`).get(extra.id),
+      );
+      db.prepare(`UPDATE users SET platform_role = ? WHERE id = ?`).run(
+        ownsWorkspace ? 'ORGANIZER' : 'USER',
+        extra.id,
+      );
+    }
+  }
+
+  db.exec(`
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_users_firebase_uid
+    ON users(firebase_uid)
+    WHERE firebase_uid IS NOT NULL;
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_single_creator_account
+    ON users(platform_role)
+    WHERE platform_role = 'CREATOR';
   `);
   return db;
 }

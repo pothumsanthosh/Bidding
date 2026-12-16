@@ -13,7 +13,7 @@ import {
   WifiOff,
 } from 'lucide-react';
 import type { CreditTransaction, EventRecord, OfflineReconciliationEntry } from '@auction-hub/shared';
-import { apiRequest, getAuthToken } from '../lib/api';
+import { apiRequest, getAuthToken, resolveApiUrl } from '../lib/api';
 import { getPortalHome, getPortalPrefix } from '../lib/portal';
 import { useAuth } from '../context/AuthContext';
 import { AppShell } from '../components/layout/AppShell';
@@ -314,7 +314,7 @@ export function CreditManagementPage() {
   const downloadCsv = async () => {
     if (!eventId) return;
     const token = getAuthToken();
-    const res = await fetch(`/api/events/${eventId}/credits/export.csv`, {
+    const res = await fetch(resolveApiUrl(`/api/events/${eventId}/credits/export.csv`), {
       headers: token ? { Authorization: `Bearer ${token}` } : {},
     });
     const blob = await res.blob();

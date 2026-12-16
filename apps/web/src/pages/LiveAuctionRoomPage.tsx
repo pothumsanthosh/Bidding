@@ -32,7 +32,7 @@ import type {
   QuestionType,
   RankedBidder,
 } from '@auction-hub/shared';
-import { apiRequest } from '../lib/api';
+import { apiRequest, resolveWsUrl } from '../lib/api';
 import { getPortalHome, getPortalPrefix } from '../lib/portal';
 import { useAuth } from '../context/AuthContext';
 import { AppShell } from '../components/layout/AppShell';
@@ -209,8 +209,7 @@ export function LiveAuctionRoomPage() {
 
   useEffect(() => {
     if (!eventId) return;
-    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const ws = new WebSocket(`${protocol}//${window.location.host}/ws?eventId=${eventId}`);
+    const ws = new WebSocket(resolveWsUrl(`/ws?eventId=${eventId}`));
     ws.onopen = () => setWsConnected(true);
     ws.onclose = () => setWsConnected(false);
     ws.onmessage = () => {

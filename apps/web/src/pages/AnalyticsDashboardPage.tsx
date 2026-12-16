@@ -13,7 +13,7 @@ import {
   YAxis,
 } from 'recharts';
 import type { EventRecord } from '@auction-hub/shared';
-import { apiRequest, getAuthToken } from '../lib/api';
+import { apiRequest, getAuthToken, resolveApiUrl } from '../lib/api';
 import { getPortalHome, getPortalPrefix } from '../lib/portal';
 import { useAuth } from '../context/AuthContext';
 import { AppShell } from '../components/layout/AppShell';
@@ -70,7 +70,7 @@ export function AnalyticsDashboardPage() {
   const downloadCsv = async () => {
     if (!eventId) return;
     const token = getAuthToken();
-    const res = await fetch(`/api/events/${eventId}/analytics/export.csv`, {
+    const res = await fetch(resolveApiUrl(`/api/events/${eventId}/analytics/export.csv`), {
       headers: token ? { Authorization: `Bearer ${token}` } : {},
     });
     const blob = await res.blob();
