@@ -1,126 +1,103 @@
 rules_version = '2';
+
 service cloud.firestore {
   match /databases/{database}/documents {
     function isSignedIn() {
       return request.auth != null;
     }
 
-    function isPlatformOwner() {
-      return isSignedIn() &&
-        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.platformRole == 'PLATFORM_OWNER';
-    }
-
-    function eventDoc(eventId) {
-      return get(/databases/$(database)/documents/events/$(eventId)).data;
-    }
-
-    function eventMemberDoc(eventId) {
-      return get(/databases/$(database)/documents/eventMembers/$(eventId + '_' + request.auth.uid)).data;
-    }
-
-    function isEventOwner(eventId) {
-      return isSignedIn() && eventDoc(eventId).ownerUserId == request.auth.uid;
-    }
-
-    function isEventMember(eventId) {
-      return isSignedIn() &&
-        exists(/databases/$(database)/documents/eventMembers/$(eventId + '_' + request.auth.uid));
-    }
-
-    function isEventAdminOrOrganizer(eventId) {
-      return isPlatformOwner() || isEventOwner(eventId) || (
-        isEventMember(eventId) &&
-        eventMemberDoc(eventId).role in ['EVENT_ORGANIZER', 'EVENT_ADMIN']
-      );
-    }
-
-    function canViewEvent(eventId) {
-      return eventDoc(eventId).visibility == 'PUBLIC' || isPlatformOwner() || isEventOwner(eventId) || isEventMember(eventId);
-    }
-
+    // All authoritative data access, role-filtered projections, bid privacy,
+    // answer-key protection, credit transactions, and single-Creator invariants
+    // are enforced exclusively on the backend Cloud Function (`api`) via Firebase Admin SDK.
     match /platformSettings/{docId} {
-      allow read: if true;
-      allow write: if isPlatformOwner();
+      allow read, write: if false;
     }
 
     match /users/{userId} {
-      allow read: if isSignedIn() && (request.auth.uid == userId || isPlatformOwner());
-      allow create: if isSignedIn() && request.auth.uid == userId;
-      allow update: if isPlatformOwner() || (
-        isSignedIn() && request.auth.uid == userId &&
-        request.resource.data.platformRole == resource.data.platformRole &&
-        request.resource.data.status == resource.data.status
-      );
-      allow delete: if isPlatformOwner();
+      allow read, write: if false;
     }
 
     match /organizations/{orgId} {
-      allow read: if isSignedIn() && (resource.data.ownerUserId == request.auth.uid || isPlatformOwner());
-      allow create: if isSignedIn() && request.resource.data.ownerUserId == request.auth.uid;
-      allow update, delete: if isSignedIn() && (resource.data.ownerUserId == request.auth.uid || isPlatformOwner());
+      allow read, write: if false;
     }
 
     match /events/{eventId} {
-      allow read: if resource.data.visibility == 'PUBLIC' || isPlatformOwner() || isEventOwner(eventId) || isEventMember(eventId);
-      allow create: if isSignedIn() && request.resource.data.ownerUserId == request.auth.uid;
-      allow update, delete: if isPlatformOwner() || isEventOwner(eventId);
+      allow read, write: if false;
     }
 
     match /eventMembers/{memberId} {
-      allow read: if isSignedIn() && (resource.data.userId == request.auth.uid || isEventAdminOrOrganizer(resource.data.eventId));
-      allow write: if isPlatformOwner() || isEventOwner(request.resource.data.eventId);
+      allow read, write: if false;
     }
 
     match /teams/{teamId} {
-      allow read: if canViewEvent(resource.data.eventId);
-      // Official balance updates are strictly Cloud-Function / server-only
-      allow create, update, delete: if false;
+      allow read, write: if false;
     }
 
-    match /teamMembers/{tmId} {
-      allow read: if canViewEvent(resource.data.eventId);
-      allow write: if false;
+    match /teamMembers/{memberId} {
+      allow read, write: if false;
     }
 
     match /questions/{questionId} {
-      // Unreleased questions must NEVER be readable directly by teams or spectators
-      allow read, write: if isEventAdminOrOrganizer(resource.data.eventId);
+      allow read, write: if false;
     }
 
     match /auctionRounds/{roundId} {
-      allow read: if canViewEvent(resource.data.eventId);
-      allow write: if false;
+      allow read, write: if false;
+    }
+
+    match /recoverySessions/{sessionId} {
+      allow read, write: if false;
     }
 
     match /bids/{bidId} {
-      // Blind bids only readable by owner/admin until round reveals them via Cloud Function
-      allow read: if isEventAdminOrOrganizer(resource.data.eventId) || (
-        isSignedIn() && resource.data.submittedByUserId == request.auth.uid
-      );
-      allow write: if false;
+      allow read, write: if false;
     }
 
     match /transactions/{txId} {
-      allow read: if canViewEvent(resource.data.eventId);
-      allow write: if false;
+      allow read, write: if false;
     }
 
-    match /leaderboardSnapshots/{snapId} {
-      allow read: if canViewEvent(resource.data.eventId);
-      allow write: if false;
+    match /leaderboardSnapshots/{snapshotId} {
+      allow read, write: if false;
     }
 
-    match /eventActivities/{actId} {
-      allow read: if canViewEvent(resource.data.eventId);
-      allow write: if false;
+    match /eventActivities/{activityId} {
+      allow read, write: if false;
     }
 
-    match /invitations/{invId} {
-      allow read: if isSignedIn() && (
-        resource.data.email == request.auth.token.email ||
-        isEventAdminOrOrganizer(resource.data.eventId)
+    match /invitations/{invitationId} {
+      allow read, write: if false;
+    }
+
+    match /offlineReconciliations/{reconciliationId} {
+      allow read, write: if false;
+    }
+
+    match /mediaAssets/{mediaId} {
+      allow read, write: if false;
+    }
+
+    match /uniqueLocks/{lockId} {
+      allow read, write: if false;
+    }
+
+    // Non-sensitive live invalidation cursor (`onSnapshot`) — holds revision timestamps only.
+    // Never stores bids, unrevealed questions, or answer keys.
+    match /eventSync/{eventId} {
+      allow get: if resource != null && (
+        resource.data.visibility == 'PUBLIC'
+        || (isSignedIn() && (
+          request.auth.uid in resource.data.authorizedUids
+          || (request.auth.token.appUserId != null && request.auth.token.appUserId in resource.data.authorizedUids)
+        ))
       );
-      allow write: if false;
+      allow list: if false;
+      allow create, update, delete: if false;
+    }
+
+    // Default deny for any unmatched collections
+    match /{document=**} {
+      allow read, write: if false;
     }
   }
 }

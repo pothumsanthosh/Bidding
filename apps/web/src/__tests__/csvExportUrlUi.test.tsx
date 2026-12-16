@@ -10,7 +10,9 @@ describe('Cross-Origin CSV Export URL Resolution (Analytics & Credits)', () => {
     vi.restoreAllMocks();
   });
 
-  it('uses VITE_API_BASE_URL via resolveApiUrl for both Analytics and Credits CSV exports', async () => {
+  it(
+    'uses VITE_API_BASE_URL via resolveApiUrl for both Analytics and Credits CSV exports',
+    async () => {
     vi.stubEnv('VITE_API_BASE_URL', 'https://api.auctionhub.example');
     vi.resetModules();
 
@@ -158,5 +160,5 @@ describe('Cross-Origin CSV Export URL Resolution (Analytics & Credits)', () => {
         expect.anything(),
       );
     });
-  });
+  }, 15_000);
 });

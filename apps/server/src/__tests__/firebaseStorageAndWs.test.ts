@@ -6,6 +6,8 @@ import { afterAll, describe, expect, it } from 'vitest';
 import { WebSocket } from 'ws';
 import { createApp } from '../app.js';
 import { signToken } from '../auth/crypto.js';
+import { COLLECTIONS } from '../db/firestoreTypes.js';
+import { createMemoryFirestore, type MemoryFirestore } from '../db/memoryFirestore.js';
 import { createDatabase } from '../db/schema.js';
 import { seedInitialData } from '../db/seed.js';
 import { writeMediaFile } from '../media/mediaService.js';
@@ -62,14 +64,16 @@ function createInMemoryFirebaseBucket(): {
 
 describe('Phase 3–5 Firebase Storage Adapter, Migration & WebSocket Hardening', () => {
   const servers: http.Server[] = [];
-  const dbs: Array<ReturnType<typeof createDatabase>> = [];
+  const dbs: MemoryFirestore[] = [];
+  const sqliteDbs: Array<ReturnType<typeof createDatabase>> = [];
   const tmpDirs: string[] = [];
 
   afterAll(async () => {
     for (const server of servers) {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
-    for (const db of dbs) db.close();
+    for (const db of sqliteDbs) db.close();
+    dbs.length = 0;
     for (const dir of tmpDirs) {
       fs.rmSync(dir, { recursive: true, force: true });
     }
@@ -79,9 +83,9 @@ describe('Phase 3–5 Firebase Storage Adapter, Migration & WebSocket Hardening'
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ah-fb-storage-'));
     tmpDirs.push(tmpDir);
 
-    const db = createDatabase(':memory:');
+    const db = createMemoryFirestore(tmpDir);
     dbs.push(db);
-    seedInitialData(db, tmpDir);
+    await seedInitialData(db, tmpDir);
 
     const { bucket, objects } = createInMemoryFirebaseBucket();
     const fbStorage = createFirebaseMediaStorageFromBucket(bucket, tmpDir);
@@ -103,7 +107,7 @@ describe('Phase 3–5 Firebase Storage Adapter, Migration & WebSocket Hardening'
     const healthRes = await fetch(`${baseUrl}/api/health`);
     expect(healthRes.status).toBe(200);
     const health = (await healthRes.json()) as { ok: boolean; db: string; mediaProvider: string };
-    expect(health).toMatchObject({ ok: true, db: 'ok', mediaProvider: 'firebase' });
+    expect(health).toMatchObject({ ok: true, db: 'firestore', mediaProvider: 'firebase' });
 
     const orgLogin = await fetch(`${baseUrl}/api/auth/login`, {
       method: 'POST',
@@ -134,15 +138,14 @@ describe('Phase 3–5 Firebase Storage Adapter, Migration & WebSocket Hardening'
     expect(uploadRes.status).toBe(201);
     const { asset } = (await uploadRes.json()) as { asset: { id: string; url: string } };
 
-    // Stored in Firebase bucket with structured path and metadata in SQLite
-    const dbRow = db
-      .prepare(`SELECT storage_provider, storage_path FROM media_assets WHERE id = ?`)
-      .get(asset.id) as { storage_provider: string; storage_path: string };
-    expect(dbRow.storage_provider).toBe('firebase');
-    expect(dbRow.storage_path).toBe(
+    // Stored in Firebase bucket with structured path and metadata in Firestore
+    const dbSnap = await db.collection(COLLECTIONS.mediaAssets).doc(asset.id).get();
+    const dbRow = dbSnap.data() as { storageProvider: string; storagePath: string };
+    expect(dbRow.storageProvider).toBe('firebase');
+    expect(dbRow.storagePath).toBe(
       `auction-hub/events/evt_iete_electronic_auction/QUESTION_IMAGE/${asset.id}.png`,
     );
-    expect(objects.has(dbRow.storage_path)).toBe(true);
+    expect(objects.has(dbRow.storagePath)).toBe(true);
 
     // Owning Organizer can retrieve it; User cannot view unreleased question image (403)
     const orgGet = await fetch(`${baseUrl}${asset.url}`, {
@@ -162,26 +165,27 @@ describe('Phase 3–5 Firebase Storage Adapter, Migration & WebSocket Hardening'
       headers: { Authorization: `Bearer ${orgToken}` },
     });
     expect(delRes.status).toBe(200);
-    expect(objects.has(dbRow.storage_path)).toBe(false);
-    expect(
-      db.prepare(`SELECT id FROM media_assets WHERE id = ?`).get(asset.id),
-    ).toBeUndefined();
+    expect(objects.has(dbRow.storagePath)).toBe(false);
+    expect((await db.collection(COLLECTIONS.mediaAssets).doc(asset.id).get()).exists).toBe(false);
 
-    // Migrate existing local seeded media assets to Firebase Storage preserving local rollback files
+    // Migrate existing local SQLite media assets to Firebase Storage preserving local rollback files
+    const sqliteDb = createDatabase(':memory:');
+    sqliteDbs.push(sqliteDb);
+    sqliteDb.exec('PRAGMA foreign_keys = OFF;');
     const localKey = 'med_local_test_asset.png';
     writeMediaFile(tmpDir, localKey, TINY_PNG);
-    db.prepare(
+    sqliteDb.prepare(
       `INSERT INTO media_assets (id, owner_user_id, event_id, kind, mime_type, original_name, size_bytes, width, height, focal_x, focal_y, storage_key, storage_provider, created_at)
        VALUES ('med_local_test_asset', 'usr_iete_organizer', 'evt_iete_electronic_auction', 'EVENT_COVER', 'image/png', 'cover.png', ?, 16, 16, 50, 50, ?, 'local', '2026-01-01')`,
     ).run(TINY_PNG.length, localKey);
 
-    const migrationReport = await migrateLocalMediaToFirebaseStorage(db, tmpDir, fbStorage);
+    const migrationReport = await migrateLocalMediaToFirebaseStorage(sqliteDb, tmpDir, fbStorage);
     expect(migrationReport.totalLocalAssets).toBeGreaterThanOrEqual(1);
     expect(migrationReport.migrated).toBe(migrationReport.totalLocalAssets);
     expect(migrationReport.failedIds).toEqual([]);
     // Rollback copy on local disk is intentionally preserved
     expect(fs.existsSync(path.join(tmpDir, localKey))).toBe(true);
-    const migratedRow = db
+    const migratedRow = sqliteDb
       .prepare(`SELECT storage_provider, storage_path FROM media_assets WHERE id = 'med_local_test_asset'`)
       .get() as { storage_provider: string; storage_path: string };
     expect(migratedRow.storage_provider).toBe('firebase');
@@ -189,25 +193,37 @@ describe('Phase 3–5 Firebase Storage Adapter, Migration & WebSocket Hardening'
   });
 
   it('enforces WebSocket Origin allowlist, PRIVATE event authorization, and graceful hub close', async () => {
-    const db = createDatabase(':memory:');
+    const db = createMemoryFirestore();
     dbs.push(db);
-    seedInitialData(db);
+    await seedInitialData(db);
 
     const jwtSecret = 'ws-auth-test-jwt-secret-min-32-chars!!';
-    const orgRow = db
-      .prepare(`SELECT id, email, platform_role FROM users WHERE email = 'organizer@college.edu'`)
-      .get() as { id: string; email: string; platform_role: 'ORGANIZER' };
+    const orgSnap = await db.collection(COLLECTIONS.users).doc('usr_iete_organizer').get();
+    const orgRow = orgSnap.data() as { id: string; email: string; platformRole: 'ORGANIZER' };
     const orgToken = signToken(
-      { sub: orgRow.id, email: orgRow.email, platformRole: orgRow.platform_role },
+      { sub: orgRow.id, email: orgRow.email, platformRole: orgRow.platformRole },
       jwtSecret,
     );
 
-    db.prepare(
-      `INSERT INTO events (
-        id, organization_id, owner_user_id, template_id, name, description, category, mode,
-        starts_at, status, visibility, invite_code, theme_color, offline_mode_active, config_json, created_at, updated_at
-      ) VALUES ('evt_private_ws', 'org_iete_forum', ?, 'custom', 'Private WS Event', 'Private', 'Tech', 'ONLINE', '2026-12-20T00:00:00Z', 'LIVE', 'PRIVATE', 'PRIV-WS', '#43D9C5', 0, '{}', '2026-01-01', '2026-01-01')`,
-    ).run(orgRow.id);
+    await db.collection(COLLECTIONS.events).doc('evt_private_ws').set({
+      id: 'evt_private_ws',
+      organizationId: 'org_iete_forum',
+      ownerUserId: orgRow.id,
+      templateId: 'custom',
+      name: 'Private WS Event',
+      description: 'Private',
+      category: 'Tech',
+      mode: 'ONLINE',
+      startsAt: '2026-12-20T00:00:00Z',
+      status: 'LIVE',
+      visibility: 'PRIVATE',
+      inviteCode: 'PRIV-WS',
+      themeColor: '#43D9C5',
+      offlineModeActive: false,
+      config: {},
+      createdAt: '2026-01-01',
+      updatedAt: '2026-01-01',
+    });
 
     const hub = new RealtimeHub();
     const app = createApp({

@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import type { DatabaseSync } from 'node:sqlite';
+import { COLLECTIONS, commitChunkedBatch, type FirestoreDb, type FirestoreDocRef } from '../db/firestoreTypes.js';
 import { writeMediaFile } from '../media/mediaService.js';
 
 export interface ElectronicAuctionQuestionSpec {
@@ -945,8 +945,8 @@ export const ELECTRONIC_RECOVERY_POOL: Array<[string, string, string[], string, 
   ],
 ];
 
-export function insertElectronicAuction40Pack(
-  db: DatabaseSync,
+export async function insertElectronicAuction40Pack(
+  db: FirestoreDb,
   params: {
     eventId: string;
     ownerUserId: string;
@@ -954,7 +954,7 @@ export function insertElectronicAuction40Pack(
     useFixedQuestionIds?: boolean;
     includeRecoveryPool?: boolean;
   },
-): { insertedCount: number } {
+): Promise<{ insertedCount: number }> {
   const {
     eventId,
     ownerUserId,
@@ -966,24 +966,21 @@ export function insertElectronicAuction40Pack(
   const baseTime = Date.now() - 60_000;
   let insertedCount = 0;
 
-  const stmtCheckQ = db.prepare(`SELECT id FROM questions WHERE id = ? AND event_id = ?`);
-  const stmtInsertQ = db.prepare(
-    `INSERT INTO questions (
-      id, event_id, category, difficulty, question_type, prompt, options_json,
-      correct_answer, explanation, images_json, is_recovery_pool, created_at
-    ) VALUES (?, ?, ?, ?, 'MCQ', ?, ?, ?, ?, ?, 0, ?)`,
-  );
-  const stmtInsertMedia = db.prepare(
-    `INSERT INTO media_assets (
-      id, owner_user_id, event_id, question_id, team_id, kind, mime_type, original_name,
-      size_bytes, width, height, focal_x, focal_y, storage_key, created_at
-    ) VALUES (?, ?, ?, ?, NULL, 'QUESTION_IMAGE', 'image/svg+xml', ?, ?, ?, ?, 50, 50, ?, ?)`,
-  );
+  const existingQuestionsSnap = await db
+    .collection(COLLECTIONS.questions)
+    .where('eventId', '==', eventId)
+    .get();
+  const existingQuestionIds = new Set(existingQuestionsSnap.docs.map((d) => d.id));
+  const existingRecoveryCount = existingQuestionsSnap.docs.filter((d) =>
+    Boolean(d.data()?.isRecoveryPool),
+  ).length;
+
+  const ops: Array<{ kind: 'set'; ref: FirestoreDocRef; data: Record<string, unknown> }> = [];
 
   for (let i = 0; i < ELECTRONIC_AUCTION_40_QUESTIONS.length; i += 1) {
-    const q = ELECTRONIC_AUCTION_40_QUESTIONS[i];
+    const q = ELECTRONIC_AUCTION_40_QUESTIONS[i]!;
     const qId = useFixedQuestionIds ? q.code : `q_${crypto.randomUUID()}`;
-    if (useFixedQuestionIds && stmtCheckQ.get(qId, eventId)) {
+    if (useFixedQuestionIds && existingQuestionIds.has(qId)) {
       continue;
     }
 
@@ -1000,25 +997,37 @@ export function insertElectronicAuction40Pack(
     }> = [];
 
     if (q.diagramKey && SVG_DIAGRAMS[q.diagramKey]) {
-      const diag = SVG_DIAGRAMS[q.diagramKey];
+      const diag = SVG_DIAGRAMS[q.diagramKey]!;
       const mediaId = `med_${crypto.randomUUID()}`;
       const storageKey = `${mediaId}.svg`;
       const svgBuf = Buffer.from(diag.svg, 'utf8');
       if (mediaDir) {
         writeMediaFile(mediaDir, storageKey, svgBuf);
       }
-      stmtInsertMedia.run(
-        mediaId,
-        ownerUserId,
-        eventId,
-        qId,
-        diag.fileName,
-        svgBuf.length,
-        diag.width,
-        diag.height,
-        storageKey,
-        createdAt,
-      );
+      ops.push({
+        kind: 'set',
+        ref: db.collection(COLLECTIONS.mediaAssets).doc(mediaId),
+        data: {
+          id: mediaId,
+          ownerUserId,
+          eventId,
+          questionId: qId,
+          teamId: null,
+          kind: 'QUESTION_IMAGE',
+          mimeType: 'image/svg+xml',
+          originalName: diag.fileName,
+          sizeBytes: svgBuf.length,
+          width: diag.width,
+          height: diag.height,
+          focalX: 50,
+          focalY: 50,
+          storageKey,
+          storageProvider: mediaDir ? 'local' : 'inline_svg',
+          storagePath: null,
+          inlineSvg: diag.svg,
+          createdAt,
+        },
+      });
       images.push({
         id: mediaId,
         url: `/api/media/${mediaId}`,
@@ -1031,46 +1040,60 @@ export function insertElectronicAuction40Pack(
       });
     }
 
-    stmtInsertQ.run(
-      qId,
-      eventId,
-      q.category,
-      q.difficulty,
-      q.prompt,
-      JSON.stringify(q.options),
-      q.correctAnswer,
-      q.explanation,
-      JSON.stringify(images),
-      createdAt,
-    );
+    ops.push({
+      kind: 'set',
+      ref: db.collection(COLLECTIONS.questions).doc(qId),
+      data: {
+        id: qId,
+        eventId,
+        category: q.category,
+        difficulty: q.difficulty,
+        questionType: 'MCQ',
+        prompt: q.prompt,
+        options: q.options,
+        correctAnswer: q.correctAnswer,
+        explanation: q.explanation,
+        images,
+        usedInRoundId: null,
+        skippedAt: null,
+        skippedInStage: null,
+        isRecoveryPool: false,
+        createdAt,
+      },
+    });
     insertedCount += 1;
   }
 
-  if (includeRecoveryPool) {
-    const existingRecoveryCount = (
-      db
-        .prepare(`SELECT COUNT(*) as cnt FROM questions WHERE event_id = ? AND is_recovery_pool = 1`)
-        .get(eventId) as { cnt: number }
-    ).cnt;
-    if (existingRecoveryCount === 0) {
-      const now = new Date().toISOString();
-      const stmtRec = db.prepare(
-        `INSERT INTO questions (id, event_id, category, difficulty, question_type, prompt, options_json, correct_answer, explanation, is_recovery_pool, created_at)
-         VALUES (?, ?, ?, 'MEDIUM', 'MCQ', ?, ?, ?, ?, 1, ?)`,
-      );
-      for (const [topic, prompt, opts, ans, exp] of ELECTRONIC_RECOVERY_POOL) {
-        stmtRec.run(
-          `rec_${crypto.randomUUID()}`,
+  if (includeRecoveryPool && existingRecoveryCount === 0) {
+    const now = new Date().toISOString();
+    for (const [topic, prompt, opts, ans, exp] of ELECTRONIC_RECOVERY_POOL) {
+      const recId = `rec_${crypto.randomUUID()}`;
+      ops.push({
+        kind: 'set',
+        ref: db.collection(COLLECTIONS.questions).doc(recId),
+        data: {
+          id: recId,
           eventId,
-          topic,
+          category: topic,
+          difficulty: 'MEDIUM',
+          questionType: 'MCQ',
           prompt,
-          JSON.stringify(opts),
-          ans,
-          exp,
-          now,
-        );
-      }
+          options: opts,
+          correctAnswer: ans,
+          explanation: exp,
+          images: [],
+          usedInRoundId: null,
+          skippedAt: null,
+          skippedInStage: null,
+          isRecoveryPool: true,
+          createdAt: now,
+        },
+      });
     }
+  }
+
+  if (ops.length > 0) {
+    await commitChunkedBatch(db, ops);
   }
 
   return { insertedCount };

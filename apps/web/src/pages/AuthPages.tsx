@@ -9,7 +9,10 @@ import { getPortalHome, getPortalLabel } from '../lib/portal';
 import { Badge, Button, Card, Input, Select, useToast } from '../components/ui/Primitives';
 
 const DEMO_ACCOUNTS_ENABLED =
-  !import.meta.env.PROD && import.meta.env.VITE_DISABLE_DEMO_ACCOUNTS !== 'true';
+  import.meta.env.DEV &&
+  !import.meta.env.PROD &&
+  import.meta.env.MODE !== 'production' &&
+  import.meta.env.VITE_DISABLE_DEMO_ACCOUNTS !== 'true';
 
 export function LoginPage({ portal }: { portal?: PlatformRole }) {
   const { login, loginWithGoogle } = useAuth();

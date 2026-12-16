@@ -1,165 +1,301 @@
 import { Router } from 'express';
-import type { DatabaseSync } from 'node:sqlite';
-import { queryAll, queryOne } from '../db/schema.js';
-import { requirePortalRole, type AuthenticatedRequest } from '../middleware/auth.js';
+import { COLLECTIONS, type FirestoreDb } from '../db/firestoreTypes.js';
+import { asyncHandler, requirePortalRole, type AuthenticatedRequest } from '../middleware/auth.js';
 
-export function createDashboardRouter(db: DatabaseSync) {
+export function createDashboardRouter(db: FirestoreDb) {
   const router = Router();
 
-  router.get('/organizer', requirePortalRole('ORGANIZER'), (req: AuthenticatedRequest, res) => {
-    const userId = req.user!.id;
+  router.get(
+    '/organizer',
+    requirePortalRole('ORGANIZER'),
+    asyncHandler(async (req: AuthenticatedRequest, res) => {
+      const userId = req.user!.id;
 
-    // Organizers independently own and manage only their own created events
-    const events = queryAll<{
-      id: string;
-      name: string;
-      subtitle: string | null;
-      templateId: string;
-      category: string;
-      mode: string;
-      startsAt: string;
-      status: string;
-      visibility: string;
-      inviteCode: string;
-      themeColor: string;
-      coverUrl: string | null;
-      bannerUrl: string | null;
-      posterUrl: string | null;
-      organizationId: string;
-      organizationName: string;
-      teamCount: number;
-      participantCount: number;
-      roundCount: number;
-    }>(
-      db,
-      `SELECT e.id, e.name, e.subtitle, e.template_id as templateId, e.category, e.mode,
-              e.starts_at as startsAt, e.status, e.visibility, e.invite_code as inviteCode,
-              e.theme_color as themeColor, e.cover_url as coverUrl, e.banner_url as bannerUrl,
-              e.poster_url as posterUrl, e.organization_id as organizationId,
-              o.name as organizationName,
-              (SELECT COUNT(*) FROM teams t WHERE t.event_id = e.id) as teamCount,
-              (SELECT COUNT(*) FROM team_members tm WHERE tm.event_id = e.id) as participantCount,
-              (SELECT COUNT(*) FROM auction_rounds r WHERE r.event_id = e.id) as roundCount
-       FROM events e
-       JOIN organizations o ON o.id = e.organization_id
-       WHERE e.owner_user_id = ?
-       ORDER BY e.created_at DESC`,
-      userId,
-    );
+      const [eventsSnap, orgsSnap, teamsSnap, tmSnap, roundsSnap, activitiesSnap] = await Promise.all([
+        db.collection(COLLECTIONS.events).where('ownerUserId', '==', userId).get(),
+        db.collection(COLLECTIONS.organizations).where('ownerUserId', '==', userId).get(),
+        db.collection(COLLECTIONS.teams).get(),
+        db.collection(COLLECTIONS.teamMembers).get(),
+        db.collection(COLLECTIONS.auctionRounds).get(),
+        db.collection(COLLECTIONS.eventActivities).get(),
+      ]);
 
-    const totalEvents = events.length;
-    const activeEvents = events.filter(
-      (e) => e.status === 'LIVE' || e.status === 'REGISTRATION_OPEN',
-    ).length;
-    const completedEvents = events.filter((e) => e.status === 'COMPLETED').length;
-    const upcomingEvents = events.filter((e) => e.status === 'UPCOMING' || e.status === 'DRAFT').length;
-    const totalTeams = events.reduce((acc, e) => acc + (e.teamCount ?? 0), 0);
-    const totalParticipants = events.reduce((acc, e) => acc + (e.participantCount ?? 0), 0);
+      const orgNameById = new Map<string, string>();
+      for (const doc of orgsSnap.docs) {
+        if (doc.data()) orgNameById.set(doc.id, String(doc.data()!.name ?? ''));
+      }
 
-    const eventIds = events.map((e) => e.id);
-    const recentActivities =
-      eventIds.length > 0
-        ? queryAll(
-            db,
-            `SELECT a.id, a.event_id as eventId, e.name as eventName, a.actor_role as actorRole,
-                    a.type, a.message, a.created_at as createdAt
-             FROM event_activities a
-             JOIN events e ON e.id = a.event_id
-             WHERE a.event_id IN (${eventIds.map(() => '?').join(',')})
-             ORDER BY a.created_at DESC
-             LIMIT 15`,
-            ...eventIds,
-          )
-        : [];
+      const teamCountByEvent = new Map<string, number>();
+      for (const d of teamsSnap.docs) {
+        const eid = String(d.data()?.eventId ?? '');
+        if (eid) teamCountByEvent.set(eid, (teamCountByEvent.get(eid) ?? 0) + 1);
+      }
 
-    const performanceSeries = events.slice(0, 8).map((e) => ({
-      name: e.name.length > 16 ? `${e.name.slice(0, 14)}…` : e.name,
-      teams: e.teamCount,
-      participants: e.participantCount,
-      rounds: e.roundCount,
-    }));
+      const participantCountByEvent = new Map<string, number>();
+      for (const d of tmSnap.docs) {
+        const eid = String(d.data()?.eventId ?? '');
+        if (eid) participantCountByEvent.set(eid, (participantCountByEvent.get(eid) ?? 0) + 1);
+      }
 
-    res.json({
-      kpis: {
-        totalEvents,
-        activeEvents,
-        completedEvents,
-        upcomingEvents,
-        totalParticipants,
-        totalTeams,
-      },
-      events,
-      recentActivities,
-      performanceSeries,
-    });
-  });
+      const roundCountByEvent = new Map<string, number>();
+      for (const d of roundsSnap.docs) {
+        const eid = String(d.data()?.eventId ?? '');
+        if (eid) roundCountByEvent.set(eid, (roundCountByEvent.get(eid) ?? 0) + 1);
+      }
 
-  router.get('/user', requirePortalRole('USER'), (req: AuthenticatedRequest, res) => {
-    const userId = req.user!.id;
+      const events = eventsSnap.docs
+        .map((doc) => {
+          const e = doc.data()!;
+          return {
+            id: doc.id,
+            name: String(e.name ?? ''),
+            subtitle: (e.subtitle ?? null) as string | null,
+            templateId: String(e.templateId ?? ''),
+            category: String(e.category ?? ''),
+            mode: String(e.mode ?? ''),
+            startsAt: String(e.startsAt ?? ''),
+            status: String(e.status ?? ''),
+            visibility: String(e.visibility ?? 'PUBLIC'),
+            inviteCode: String(e.inviteCode ?? ''),
+            themeColor: String(e.themeColor ?? '#43D9C5'),
+            coverUrl: (e.coverUrl ?? null) as string | null,
+            bannerUrl: (e.bannerUrl ?? null) as string | null,
+            posterUrl: (e.posterUrl ?? null) as string | null,
+            organizationId: String(e.organizationId ?? ''),
+            organizationName: String(
+              e.organizationName ?? orgNameById.get(String(e.organizationId ?? '')) ?? '',
+            ),
+            teamCount: teamCountByEvent.get(doc.id) ?? 0,
+            participantCount: participantCountByEvent.get(doc.id) ?? 0,
+            roundCount: roundCountByEvent.get(doc.id) ?? 0,
+            createdAt: String(e.createdAt ?? ''),
+          };
+        })
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
 
-    const myEvents = queryAll(
-      db,
-      `SELECT DISTINCT e.id, e.name, e.subtitle, e.category, e.mode, e.starts_at as startsAt,
-              e.status, e.visibility, e.invite_code as inviteCode, e.theme_color as themeColor,
-              e.cover_url as coverUrl, e.banner_url as bannerUrl,
-              o.name as organizationName,
-              em.role as myRole,
-              (SELECT COUNT(*) FROM teams t WHERE t.event_id = e.id) as teamCount,
-              (SELECT COUNT(*) FROM team_members tm WHERE tm.event_id = e.id) as participantCount
-       FROM events e
-       JOIN organizations o ON o.id = e.organization_id
-       JOIN event_members em ON em.event_id = e.id AND em.user_id = ?
-       WHERE em.role IN ('TEAM_LEAD', 'TEAM_MEMBER', 'SPECTATOR')
-       ORDER BY e.starts_at DESC`,
-      userId,
-    );
+      const eventNameById = new Map(events.map((e) => [e.id, e.name]));
 
-    const discoverEvents = queryAll(
-      db,
-      `SELECT e.id, e.name, e.subtitle, e.category, e.mode, e.starts_at as startsAt,
-              e.status, e.invite_code as inviteCode, e.cover_url as coverUrl, e.banner_url as bannerUrl,
-              o.name as organizationName,
-              (SELECT COUNT(*) FROM teams t WHERE t.event_id = e.id) as teamCount
-       FROM events e
-       JOIN organizations o ON o.id = e.organization_id
-       WHERE e.visibility = 'PUBLIC' AND e.status IN ('REGISTRATION_OPEN', 'LIVE', 'UPCOMING')
-       ORDER BY e.starts_at ASC
-       LIMIT 12`,
-    );
+      const totalEvents = events.length;
+      const activeEvents = events.filter(
+        (e) => e.status === 'LIVE' || e.status === 'REGISTRATION_OPEN',
+      ).length;
+      const completedEvents = events.filter((e) => e.status === 'COMPLETED').length;
+      const upcomingEvents = events.filter((e) => e.status === 'UPCOMING' || e.status === 'DRAFT').length;
+      const totalTeams = events.reduce((acc, e) => acc + (e.teamCount ?? 0), 0);
+      const totalParticipants = events.reduce((acc, e) => acc + (e.participantCount ?? 0), 0);
 
-    const myTeams = queryAll(
-      db,
-      `SELECT t.id, t.event_id as eventId, t.name, t.logo_url as logoUrl, t.avatar_url as avatarUrl,
-              t.balance, t.invite_code as inviteCode,
-              t.correct_answers as correctAnswers, tm.role as teamRole, e.name as eventName, e.status as eventStatus
-       FROM team_members tm
-       JOIN teams t ON t.id = tm.team_id
-       JOIN events e ON e.id = t.event_id
-       WHERE tm.user_id = ?
-       ORDER BY t.created_at DESC`,
-      userId,
-    );
+      const recentActivities = activitiesSnap.docs
+        .map((doc) => {
+          const a = doc.data()!;
+          const eid = String(a.eventId ?? '');
+          const eventName = eventNameById.get(eid);
+          if (!eventName) return null;
+          return {
+            id: doc.id,
+            eventId: eid,
+            eventName,
+            actorRole: String(a.actorRole ?? ''),
+            type: String(a.type ?? ''),
+            message: String(a.message ?? ''),
+            createdAt: String(a.createdAt ?? ''),
+          };
+        })
+        .filter((a): a is NonNullable<typeof a> => Boolean(a))
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+        .slice(0, 15);
 
-    const pendingInvitations = queryAll(
-      db,
-      `SELECT i.id, i.event_id as eventId, i.team_id as teamId, i.role, i.token, i.expires_at as expiresAt,
-              e.name as eventName
-       FROM invitations i
-       JOIN events e ON e.id = i.event_id
-       WHERE LOWER(i.email) = LOWER(?) AND i.status = 'PENDING'
-       ORDER BY i.created_at DESC`,
-      req.user!.email,
-    );
+      const performanceSeries = events.slice(0, 8).map((e) => ({
+        name: e.name.length > 16 ? `${e.name.slice(0, 14)}…` : e.name,
+        teams: e.teamCount,
+        participants: e.participantCount,
+        rounds: e.roundCount,
+      }));
 
-    const orgCount =
-      queryOne<{ cnt: number }>(
-        db,
-        `SELECT COUNT(*) as cnt FROM team_members WHERE user_id = ?`,
-        userId,
-      )?.cnt ?? 0;
+      res.json({
+        kpis: {
+          totalEvents,
+          activeEvents,
+          completedEvents,
+          upcomingEvents,
+          totalParticipants,
+          totalTeams,
+        },
+        events,
+        recentActivities,
+        performanceSeries,
+      });
+    }),
+  );
 
-    res.json({ myEvents, discoverEvents, myTeams, pendingInvitations, teamMembershipCount: orgCount });
-  });
+  router.get(
+    '/user',
+    requirePortalRole('USER'),
+    asyncHandler(async (req: AuthenticatedRequest, res) => {
+      const userId = req.user!.id;
+      const userEmailLower = req.user!.email.trim().toLowerCase();
+
+      const [emSnap, eventsSnap, teamsSnap, tmSnap, invSnap] = await Promise.all([
+        db.collection(COLLECTIONS.eventMembers).where('userId', '==', userId).get(),
+        db.collection(COLLECTIONS.events).get(),
+        db.collection(COLLECTIONS.teams).get(),
+        db.collection(COLLECTIONS.teamMembers).get(),
+        db.collection(COLLECTIONS.invitations).where('email', '==', userEmailLower).get(),
+      ]);
+
+      const eventById = new Map<string, Record<string, unknown>>();
+      for (const doc of eventsSnap.docs) {
+        if (doc.data()) eventById.set(doc.id, doc.data()!);
+      }
+
+      const orgIdsToLoad = Array.from(
+        new Set(
+          eventsSnap.docs
+            .map((d) => String(d.data()?.organizationId ?? ''))
+            .filter(Boolean),
+        ),
+      );
+      const orgSnaps = await Promise.all(
+        orgIdsToLoad.map((id) => db.collection(COLLECTIONS.organizations).doc(id).get()),
+      );
+      const orgNameById = new Map<string, string>();
+      for (const os of orgSnaps) {
+        if (os.exists && os.data()) orgNameById.set(os.id, String(os.data()!.name ?? ''));
+      }
+
+      const teamCountByEvent = new Map<string, number>();
+      const teamById = new Map<string, Record<string, unknown>>();
+      for (const d of teamsSnap.docs) {
+        const data = d.data();
+        if (!data) continue;
+        teamById.set(d.id, data);
+        const eid = String(data.eventId ?? '');
+        if (eid) teamCountByEvent.set(eid, (teamCountByEvent.get(eid) ?? 0) + 1);
+      }
+
+      const participantCountByEvent = new Map<string, number>();
+      const myTeamMemberships: Array<Record<string, unknown>> = [];
+      for (const d of tmSnap.docs) {
+        const data = d.data();
+        if (!data) continue;
+        const eid = String(data.eventId ?? '');
+        if (eid) participantCountByEvent.set(eid, (participantCountByEvent.get(eid) ?? 0) + 1);
+        if (data.userId === userId) {
+          myTeamMemberships.push(data);
+        }
+      }
+
+      const PARTICIPANT_ROLES = new Set(['TEAM_LEAD', 'TEAM_MEMBER', 'SPECTATOR']);
+      const myEvents = emSnap.docs
+        .map((d) => {
+          const em = d.data()!;
+          const role = String(em.role ?? '');
+          if (!PARTICIPANT_ROLES.has(role)) return null;
+          const eid = String(em.eventId ?? '');
+          const e = eventById.get(eid);
+          if (!e) return null;
+          return {
+            id: eid,
+            name: e.name,
+            subtitle: e.subtitle ?? null,
+            category: e.category,
+            mode: e.mode,
+            startsAt: String(e.startsAt ?? ''),
+            status: e.status,
+            visibility: e.visibility,
+            inviteCode: e.inviteCode,
+            themeColor: e.themeColor,
+            coverUrl: e.coverUrl ?? null,
+            bannerUrl: e.bannerUrl ?? null,
+            organizationName: String(
+              e.organizationName ?? orgNameById.get(String(e.organizationId ?? '')) ?? '',
+            ),
+            myRole: role,
+            teamCount: teamCountByEvent.get(eid) ?? 0,
+            participantCount: participantCountByEvent.get(eid) ?? 0,
+          };
+        })
+        .filter((x): x is NonNullable<typeof x> => Boolean(x))
+        .sort((a, b) => b.startsAt.localeCompare(a.startsAt));
+
+      const DISCOVER_STATUSES = new Set(['REGISTRATION_OPEN', 'LIVE', 'UPCOMING']);
+      const discoverEvents = eventsSnap.docs
+        .map((d) => {
+          const e = d.data()!;
+          if (e.visibility !== 'PUBLIC' || !DISCOVER_STATUSES.has(String(e.status ?? ''))) {
+            return null;
+          }
+          return {
+            id: d.id,
+            name: e.name,
+            subtitle: e.subtitle ?? null,
+            category: e.category,
+            mode: e.mode,
+            startsAt: String(e.startsAt ?? ''),
+            status: e.status,
+            inviteCode: e.inviteCode,
+            coverUrl: e.coverUrl ?? null,
+            bannerUrl: e.bannerUrl ?? null,
+            organizationName: String(
+              e.organizationName ?? orgNameById.get(String(e.organizationId ?? '')) ?? '',
+            ),
+            teamCount: teamCountByEvent.get(d.id) ?? 0,
+          };
+        })
+        .filter((x): x is NonNullable<typeof x> => Boolean(x))
+        .sort((a, b) => a.startsAt.localeCompare(b.startsAt))
+        .slice(0, 12);
+
+      const myTeams = myTeamMemberships
+        .map((tm) => {
+          const tid = String(tm.teamId ?? '');
+          const t = teamById.get(tid);
+          if (!t) return null;
+          const ev = eventById.get(String(t.eventId ?? ''));
+          return {
+            id: tid,
+            eventId: t.eventId,
+            name: t.name,
+            logoUrl: t.logoUrl ?? null,
+            avatarUrl: t.avatarUrl ?? null,
+            balance: Number(t.balance ?? 0),
+            inviteCode: t.inviteCode,
+            correctAnswers: Number(t.correctAnswers ?? 0),
+            teamRole: tm.role,
+            eventName: String(ev?.name ?? ''),
+            eventStatus: String(ev?.status ?? ''),
+            createdAt: String(t.createdAt ?? ''),
+          };
+        })
+        .filter((x): x is NonNullable<typeof x> => Boolean(x))
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+
+      const pendingInvitations = invSnap.docs
+        .filter((d) => d.data()?.status === 'PENDING')
+        .map((d) => {
+          const i = d.data()!;
+          const ev = eventById.get(String(i.eventId ?? ''));
+          return {
+            id: d.id,
+            eventId: i.eventId,
+            teamId: i.teamId ?? null,
+            role: i.role,
+            token: i.token,
+            expiresAt: i.expiresAt,
+            eventName: String(ev?.name ?? ''),
+            createdAt: String(i.createdAt ?? ''),
+          };
+        })
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+
+      res.json({
+        myEvents,
+        discoverEvents,
+        myTeams,
+        pendingInvitations,
+        teamMembershipCount: myTeamMemberships.length,
+      });
+    }),
+  );
 
   return router;
 }

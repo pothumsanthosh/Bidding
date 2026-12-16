@@ -2,11 +2,12 @@ import http from 'node:http';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createApp } from '../app.js';
 import { parseTrustProxy, resolveServerConfig } from '../config.js';
-import { createDatabase } from '../db/schema.js';
+import { COLLECTIONS } from '../db/firestoreTypes.js';
+import { createMemoryFirestore, type MemoryFirestore } from '../db/memoryFirestore.js';
 import { seedInitialData } from '../db/seed.js';
 
 const ORIGINAL_NODE_ENV = process.env.NODE_ENV;
-const dbs: Array<ReturnType<typeof createDatabase>> = [];
+const dbs: MemoryFirestore[] = [];
 const servers: http.Server[] = [];
 
 afterEach(async () => {
@@ -14,9 +15,7 @@ afterEach(async () => {
   for (const server of servers.splice(0)) {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
-  for (const db of dbs.splice(0)) {
-    db.close();
-  }
+  dbs.splice(0);
 });
 
 describe('Production Security Configuration, Trust Proxy & Demo Seed Guards', () => {
@@ -67,12 +66,12 @@ describe('Production Security Configuration, Trust Proxy & Demo Seed Guards', ()
     expect(cfg.trustProxy).toBe(false);
   });
 
-  it('never inserts demo credentials in production and supports explicit bootstrap creator', () => {
+  it('never inserts demo credentials in production and supports explicit bootstrap creator', async () => {
     process.env.NODE_ENV = 'production';
-    const db = createDatabase(':memory:');
+    const db = createMemoryFirestore();
     dbs.push(db);
 
-    seedInitialData(db, undefined, {
+    await seedInitialData(db, undefined, {
       includeDemoData: true,
       bootstrapCreator: {
         email: 'owner-prod@college.edu',
@@ -81,22 +80,23 @@ describe('Production Security Configuration, Trust Proxy & Demo Seed Guards', ()
       },
     });
 
-    const users = db
-      .prepare(`SELECT email, platform_role FROM users`)
-      .all() as Array<{ email: string; platform_role: string }>;
+    const usersSnap = await db.collection(COLLECTIONS.users).get();
+    const users = usersSnap.docs.map((d) => ({
+      email: d.data()?.email,
+      platformRole: d.data()?.platformRole,
+    }));
 
-    expect(users).toEqual([{ email: 'owner-prod@college.edu', platform_role: 'CREATOR' }]);
+    expect(users).toEqual([{ email: 'owner-prod@college.edu', platformRole: 'CREATOR' }]);
 
-    const settings = db
-      .prepare(`SELECT id FROM platform_settings WHERE id = 'default'`)
-      .get() as { id: string } | undefined;
-    expect(settings?.id).toBe('default');
+    const settingsSnap = await db.collection(COLLECTIONS.platformSettings).doc('default').get();
+    expect(settingsSnap.exists).toBe(true);
+    expect(settingsSnap.id).toBe('default');
   });
 
   it('enforces per-client rate limiting via rightmost trusted proxy hop without trusting spoofed headers', async () => {
-    const db = createDatabase(':memory:');
+    const db = createMemoryFirestore();
     dbs.push(db);
-    seedInitialData(db);
+    await seedInitialData(db);
 
     const app = createApp({
       db,

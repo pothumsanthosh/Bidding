@@ -1,7 +1,7 @@
 import http from 'node:http';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createApp } from '../app.js';
-import { createDatabase } from '../db/schema.js';
+import { createMemoryFirestore, type MemoryFirestore } from '../db/memoryFirestore.js';
 import { seedInitialData } from '../db/seed.js';
 import type { FirebaseTokenVerifier } from '../auth/firebaseAdmin.js';
 
@@ -19,12 +19,12 @@ describe('Firebase Auth Integration & RBAC Enforcement', () => {
   let baseUrl: string;
   let unconfiguredServer: http.Server;
   let unconfiguredUrl: string;
-  const dbs: Array<ReturnType<typeof createDatabase>> = [];
+  const dbs: MemoryFirestore[] = [];
 
   beforeAll(async () => {
-    const db = createDatabase(':memory:');
+    const db = createMemoryFirestore();
     dbs.push(db);
-    seedInitialData(db);
+    await seedInitialData(db);
 
     const mockVerifier: FirebaseTokenVerifier = async (idToken: string) => {
       if (idToken === 'valid-new-user-token') {
@@ -80,9 +80,9 @@ describe('Firebase Auth Integration & RBAC Enforcement', () => {
     server = started.server;
     baseUrl = started.baseUrl;
 
-    const db2 = createDatabase(':memory:');
+    const db2 = createMemoryFirestore();
     dbs.push(db2);
-    seedInitialData(db2);
+    await seedInitialData(db2);
     const startedUnconfigured = await startTestServer(
       createApp({
         db: db2,
@@ -96,7 +96,7 @@ describe('Firebase Auth Integration & RBAC Enforcement', () => {
   afterAll(async () => {
     await new Promise<void>((resolve) => server.close(() => resolve()));
     await new Promise<void>((resolve) => unconfiguredServer.close(() => resolve()));
-    for (const db of dbs) db.close();
+    dbs.length = 0;
   });
 
   it('verifies Firebase ID token, registers USER/ORGANIZER cleanly, blocks CREATOR self-signup, and enforces portal isolation', async () => {

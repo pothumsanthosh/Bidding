@@ -19,8 +19,11 @@ import {
   sanitizeTerminalPasswordChunk,
   verifyFirebasePasswordSignIn,
 } from '../scripts/initCreator.js';
+import { COLLECTIONS } from '../db/firestoreTypes.js';
+import { createMemoryFirestore, type MemoryFirestore } from '../db/memoryFirestore.js';
 import { createDatabase } from '../db/schema.js';
 import { seedInitialData } from '../db/seed.js';
+import { migrateSqliteToFirestore } from '../scripts/migrateSqliteToFirestore.js';
 
 function createInMemoryAdminClient(): {
   client: FirebaseCreatorAdminClient;
@@ -72,25 +75,19 @@ function createInMemoryAdminClient(): {
 
 describe('Platform Owner (CREATOR) Initialization, RBAC & Duplicate Prevention', () => {
   const servers: http.Server[] = [];
-  const dbs: Array<ReturnType<typeof createDatabase>> = [];
+  const dbs: MemoryFirestore[] = [];
 
   afterAll(async () => {
     for (const s of servers) {
       await new Promise<void>((resolve) => s.close(() => resolve()));
     }
-    for (const db of dbs) {
-      try {
-        db.close();
-      } catch {
-        // ignore if already closed
-      }
-    }
+    dbs.length = 0;
   });
 
-  it('links Firebase Admin UID to existing SQLite Creator, prevents duplicates, enforces CREATOR login rules, and blocks Organizer/User access', async () => {
-    const db = createDatabase(':memory:');
+  it('links Firebase Admin UID to existing Creator, prevents duplicates, enforces CREATOR login rules, and blocks Organizer/User access', async () => {
+    const db = createMemoryFirestore();
     dbs.push(db);
-    seedInitialData(db);
+    await seedInitialData(db);
 
     const { client: adminClient, usersByEmail } = createInMemoryAdminClient();
     const creatorEmail = 'pothumsanthosh@gmail.com';
@@ -127,21 +124,17 @@ describe('Platform Owner (CREATOR) Initialization, RBAC & Duplicate Prevention',
     ).rejects.toThrow(/already initialized/i);
 
     // Re-running seedInitialData must preserve the linked Creator and never create a second one
-    seedInitialData(db);
-    const creatorCount = db
-      .prepare(`SELECT COUNT(*) as cnt FROM users WHERE platform_role = 'CREATOR'`)
-      .get() as { cnt: number };
-    expect(creatorCount.cnt).toBe(1);
+    await seedInitialData(db);
+    const creatorsSnap = await db
+      .collection(COLLECTIONS.users)
+      .where('platformRole', '==', 'CREATOR')
+      .get();
+    expect(creatorsSnap.size).toBe(1);
 
-    // SQLite partial unique index enforces at most one CREATOR even on raw SQL insert
-    expect(() =>
-      db
-        .prepare(
-          `INSERT INTO users (id, email, password_hash, display_name, platform_role, status, preferred_theme, reduced_motion, created_at, updated_at)
-           VALUES ('usr_dup', 'dup@example.com', 'x', 'Dup', 'CREATOR', 'ACTIVE', 'dark', 0, '2026-01-01', '2026-01-01')`,
-        )
-        .run(),
-    ).toThrow();
+    // Singleton lock prevents registering another CREATOR
+    const singletonSnap = await db.collection(COLLECTIONS.uniqueLocks).doc('creator_singleton').get();
+    expect(singletonSnap.exists).toBe(true);
+    expect(singletonSnap.data()?.firebaseUid).toBe('fb_creator_uid_1');
 
     // Verify API logins & route permissions
     const mockVerifier: FirebaseTokenVerifier = async (idToken) => {
@@ -270,7 +263,7 @@ describe('Platform Owner (CREATOR) Initialization, RBAC & Duplicate Prevention',
   });
 
   it('creates exactly one new CREATOR when none exists and prevents duplicates afterward', async () => {
-    const db = createDatabase(':memory:');
+    const db = createMemoryFirestore();
     dbs.push(db);
     const { client: adminClient } = createInMemoryAdminClient();
 
@@ -285,12 +278,17 @@ describe('Platform Owner (CREATOR) Initialization, RBAC & Duplicate Prevention',
     expect(created.firebaseUid).toBe('fb_creator_uid_1');
 
     // Calling seedInitialData afterward must not fail or insert a second CREATOR
-    seedInitialData(db);
-    const creators = db
-      .prepare(`SELECT email, firebase_uid FROM users WHERE platform_role = 'CREATOR'`)
-      .all() as Array<{ email: string; firebase_uid: string }>;
+    await seedInitialData(db);
+    const creatorsSnap = await db
+      .collection(COLLECTIONS.users)
+      .where('platformRole', '==', 'CREATOR')
+      .get();
+    const creators = creatorsSnap.docs.map((d) => ({
+      email: d.data()?.email,
+      firebaseUid: d.data()?.firebaseUid,
+    }));
     expect(creators).toEqual([
-      { email: 'pothumsanthosh@gmail.com', firebase_uid: 'fb_creator_uid_1' },
+      { email: 'pothumsanthosh@gmail.com', firebaseUid: 'fb_creator_uid_1' },
     ]);
 
     // Second initialization call must fail cleanly
@@ -302,7 +300,7 @@ describe('Platform Owner (CREATOR) Initialization, RBAC & Duplicate Prevention',
     ).rejects.toThrow(/already initialized/i);
   });
 
-  it('non-destructively reconciles legacy duplicate CREATOR rows on existing DBs and links target email without deleting users', async () => {
+  it('non-destructively reconciles legacy duplicate CREATOR rows on existing SQLite DBs, migrates to Firestore, and links target email without deleting users', async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ah-creator-legacy-'));
     const tmpDbPath = path.join(tmpDir, 'legacy.sqlite');
 
@@ -332,8 +330,13 @@ describe('Platform Owner (CREATOR) Initialization, RBAC & Duplicate Prevention',
         'ORGANIZER',
       );
 
+      // Migrate into Firestore cleanly
+      const firestore = createMemoryFirestore();
+      await migrateSqliteToFirestore({ sqliteDb: migratedDb, firestore });
+      migratedDb.close();
+
       const { client: adminClient } = createInMemoryAdminClient();
-      const result = await initializeCreatorAccount(migratedDb, adminClient, {
+      const result = await initializeCreatorAccount(firestore, adminClient, {
         email: 'pothumsanthosh@gmail.com',
         password: 'SanthoshCreatorPass!2026',
         displayName: 'Santhosh Pothum',
@@ -344,21 +347,14 @@ describe('Platform Owner (CREATOR) Initialization, RBAC & Duplicate Prevention',
       expect(result.email).toBe('pothumsanthosh@gmail.com');
       expect(result.platformRole).toBe('CREATOR');
 
-      const finalUsers = migratedDb
-        .prepare(`SELECT id, email, platform_role, firebase_uid FROM users ORDER BY created_at ASC`)
-        .all() as Array<{
-        id: string;
-        email: string;
-        platform_role: string;
-        firebase_uid: string | null;
-      }>;
+      const finalSnap = await firestore.collection(COLLECTIONS.users).get();
+      const finalUsers = finalSnap.docs.map((d) => d.data()!);
       expect(finalUsers).toHaveLength(3); // zero users deleted
-      expect(finalUsers.filter((u) => u.platform_role === 'CREATOR')).toHaveLength(1);
-      expect(finalUsers.find((u) => u.email === 'pothumsanthosh@gmail.com')?.firebase_uid).toBe(
-        'fb_creator_uid_1',
-      );
-      expect(finalUsers.find((u) => u.id === 'usr_platform_owner')?.platform_role).toBe('USER');
-      migratedDb.close();
+      expect(finalUsers.filter((u) => u.platformRole === 'CREATOR')).toHaveLength(1);
+      expect(
+        finalUsers.find((u) => u.email === 'pothumsanthosh@gmail.com')?.firebaseUid,
+      ).toBe('fb_creator_uid_1');
+      expect(finalUsers.find((u) => u.id === 'usr_platform_owner')?.platformRole).toBe('USER');
     } finally {
       try {
         fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
@@ -372,7 +368,7 @@ describe('Platform Owner (CREATOR) Initialization, RBAC & Duplicate Prevention',
     expect(sanitizeTerminalPasswordChunk('\x1b[200~Creator@2026!\x1b[201~')).toBe('Creator@2026!');
     expect(sanitizeTerminalPasswordChunk('Abc\x1b[A\x1b[D1234567')).toBe('Abc1234567');
 
-    const db = createDatabase(':memory:');
+    const db = createMemoryFirestore();
     dbs.push(db);
     const { client: adminClient, usersByEmail } = createInMemoryAdminClient();
     usersByEmail.set('pothumsanthosh@gmail.com', {
@@ -408,29 +404,51 @@ describe('Platform Owner (CREATOR) Initialization, RBAC & Duplicate Prevention',
     expect(parseCreatorCliOptions([], { CREATOR_RESET_PASSWORD: 'true' }).resetPassword).toBe(true);
     expect(parseCreatorCliOptions([], {}).resetPassword).toBe(false);
 
-    const db = createDatabase(':memory:');
+    const db = createMemoryFirestore();
     dbs.push(db);
 
     const existingUserId = 'usr_1df24791-20fc-4a7d-b265-3ee8de975ab3';
     const existingFirebaseUid = 'Rdg6naRjzcWeORTBJerfrX3AMlR2';
-    db.prepare(
-      `INSERT INTO users (id, email, password_hash, firebase_uid, display_name, platform_role, status, preferred_theme, reduced_motion, created_at, updated_at)
-       VALUES (?, 'pothumsanthosh@gmail.com', 'old_salt:old_hash', ?, 'Platform Owner', 'CREATOR', 'ACTIVE', 'dark', 0, '2026-01-01', '2026-01-01')`,
-    ).run(existingUserId, existingFirebaseUid);
-    db.prepare(
-      `INSERT INTO users (id, email, password_hash, display_name, platform_role, status, preferred_theme, reduced_motion, created_at, updated_at)
-       VALUES ('usr_keep_org', 'org@college.edu', 'x', 'Org', 'ORGANIZER', 'ACTIVE', 'dark', 0, '2026-01-01', '2026-01-01')`,
-    ).run();
+    await db.collection(COLLECTIONS.users).doc(existingUserId).set({
+      id: existingUserId,
+      email: 'pothumsanthosh@gmail.com',
+      emailLower: 'pothumsanthosh@gmail.com',
+      passwordHash: 'old_salt:old_hash',
+      firebaseUid: existingFirebaseUid,
+      displayName: 'Platform Owner',
+      avatarUrl: null,
+      platformRole: 'CREATOR',
+      status: 'ACTIVE',
+      preferredTheme: 'dark',
+      reducedMotion: false,
+      createdAt: '2026-01-01',
+      updatedAt: '2026-01-01',
+    });
+    await db.collection(COLLECTIONS.users).doc('usr_keep_org').set({
+      id: 'usr_keep_org',
+      email: 'org@college.edu',
+      emailLower: 'org@college.edu',
+      passwordHash: 'x',
+      firebaseUid: null,
+      displayName: 'Org',
+      avatarUrl: null,
+      platformRole: 'ORGANIZER',
+      status: 'ACTIVE',
+      preferredTheme: 'dark',
+      reducedMotion: false,
+      createdAt: '2026-01-01',
+      updatedAt: '2026-01-01',
+    });
 
     // Without --reset-password, precondition guard fails BEFORE password prompt
-    expect(() =>
+    await expect(
       assertCreatorBootstrapPreconditions(db, 'pothumsanthosh@gmail.com', false),
-    ).toThrow(/already initialized/i);
+    ).rejects.toThrow(/already initialized/i);
 
     // With --reset-password, precondition check allows reset
-    expect(() =>
+    await expect(
       assertCreatorBootstrapPreconditions(db, 'pothumsanthosh@gmail.com', true),
-    ).not.toThrow();
+    ).resolves.toBeDefined();
 
     const { client: adminClient, usersByEmail } = createInMemoryAdminClient();
     usersByEmail.set('pothumsanthosh@gmail.com', {
@@ -459,18 +477,17 @@ describe('Platform Owner (CREATOR) Initialization, RBAC & Duplicate Prevention',
     expect(resetResult.firebaseUid).toBe(existingFirebaseUid);
     expect(updateSpy.updatedPassword).toBe(newSecret);
 
-    const row = db
-      .prepare(`SELECT id, firebase_uid, password_hash, platform_role FROM users WHERE id = ?`)
-      .get(existingUserId) as {
+    const userSnap = await db.collection(COLLECTIONS.users).doc(existingUserId).get();
+    const row = userSnap.data() as {
       id: string;
-      firebase_uid: string;
-      password_hash: string;
-      platform_role: string;
+      firebaseUid: string;
+      passwordHash: string;
+      platformRole: string;
     };
-    expect(row.firebase_uid).toBe(existingFirebaseUid);
-    expect(row.platform_role).toBe('CREATOR');
-    expect(verifyPassword(newSecret, row.password_hash)).toBe(true);
-    expect((db.prepare(`SELECT COUNT(*) as cnt FROM users`).get() as { cnt: number }).cnt).toBe(2);
+    expect(row.firebaseUid).toBe(existingFirebaseUid);
+    expect(row.platformRole).toBe('CREATOR');
+    expect(verifyPassword(newSecret, row.passwordHash)).toBe(true);
+    expect((await db.collection(COLLECTIONS.users).get()).size).toBe(2);
 
     // Verify REST password verification helper only reports verified: true on HTTP 200
     const okRest = await verifyFirebasePasswordSignIn(

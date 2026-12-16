@@ -5,6 +5,8 @@ import path from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
 import { createApp } from '../app.js';
 import { resolveServerConfig } from '../config.js';
+import { COLLECTIONS } from '../db/firestoreTypes.js';
+import { createMemoryFirestore, type MemoryFirestore } from '../db/memoryFirestore.js';
 import { createDatabase } from '../db/schema.js';
 import { seedInitialData } from '../db/seed.js';
 import { writeMediaFile } from '../media/mediaService.js';
@@ -54,14 +56,16 @@ function createInMemoryCloudinaryClient(): {
 
 describe('Cloudinary Media Storage Integration, Security & Migration', () => {
   const servers: http.Server[] = [];
-  const dbs: Array<ReturnType<typeof createDatabase>> = [];
+  const dbs: MemoryFirestore[] = [];
+  const sqliteDbs: Array<ReturnType<typeof createDatabase>> = [];
   const tmpDirs: string[] = [];
 
   afterAll(async () => {
     for (const server of servers) {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
-    for (const db of dbs) db.close();
+    for (const db of sqliteDbs) db.close();
+    dbs.length = 0;
     for (const dir of tmpDirs) {
       fs.rmSync(dir, { recursive: true, force: true });
     }
@@ -95,9 +99,9 @@ describe('Cloudinary Media Storage Integration, Security & Migration', () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ah-cloudinary-'));
     tmpDirs.push(tmpDir);
 
-    const db = createDatabase(':memory:');
+    const db = createMemoryFirestore(tmpDir);
     dbs.push(db);
-    seedInitialData(db, tmpDir);
+    await seedInitialData(db, tmpDir);
 
     const { client, stored } = createInMemoryCloudinaryClient();
     const cloudinaryStorage = createCloudinaryMediaStorageFromClient(
@@ -123,7 +127,7 @@ describe('Cloudinary Media Storage Integration, Security & Migration', () => {
     expect(healthRes.status).toBe(200);
     expect(await healthRes.json()).toMatchObject({
       ok: true,
-      db: 'ok',
+      db: 'firestore',
       mediaProvider: 'cloudinary',
     });
 
@@ -156,11 +160,10 @@ describe('Cloudinary Media Storage Integration, Security & Migration', () => {
     expect(uploadRes.status).toBe(201);
     const { asset } = (await uploadRes.json()) as { asset: { id: string; url: string } };
 
-    const row = db
-      .prepare(`SELECT storage_provider, storage_path FROM media_assets WHERE id = ?`)
-      .get(asset.id) as { storage_provider: string; storage_path: string };
-    expect(row.storage_provider).toBe('cloudinary');
-    expect(row.storage_path).toBe(
+    const medSnap = await db.collection(COLLECTIONS.mediaAssets).doc(asset.id).get();
+    const row = medSnap.data() as { storageProvider: string; storagePath: string };
+    expect(row.storageProvider).toBe('cloudinary');
+    expect(row.storagePath).toBe(
       `auction-hub/events/evt_iete_electronic_auction/QUESTION_IMAGE/${asset.id}.png`,
     );
     expect(stored.has(`auction-hub/events/evt_iete_electronic_auction/QUESTION_IMAGE/${asset.id}`)).toBe(
@@ -182,16 +185,31 @@ describe('Cloudinary Media Storage Integration, Security & Migration', () => {
     // 3. Local fallback serves unmigrated local assets cleanly
     const legacyKey = 'med_legacy_cover.png';
     writeMediaFile(tmpDir, legacyKey, TINY_PNG);
-    db.prepare(
-      `INSERT INTO media_assets (id, owner_user_id, event_id, kind, mime_type, original_name, size_bytes, width, height, focal_x, focal_y, storage_key, storage_provider, created_at)
-       VALUES ('med_legacy_cover', 'usr_iete_organizer', 'evt_iete_electronic_auction', 'EVENT_COVER', 'image/png', 'legacy.png', ?, 16, 16, 50, 50, ?, 'local', '2026-01-01')`,
-    ).run(TINY_PNG.length, legacyKey);
+    await db.collection(COLLECTIONS.mediaAssets).doc('med_legacy_cover').set({
+      id: 'med_legacy_cover',
+      ownerUserId: 'usr_iete_organizer',
+      eventId: 'evt_iete_electronic_auction',
+      questionId: null,
+      teamId: null,
+      kind: 'EVENT_COVER',
+      mimeType: 'image/png',
+      originalName: 'legacy.png',
+      sizeBytes: TINY_PNG.length,
+      width: 16,
+      height: 16,
+      focalX: 50,
+      focalY: 50,
+      storageKey: legacyKey,
+      storageProvider: 'local',
+      storagePath: null,
+      createdAt: '2026-01-01',
+    });
 
     const fallbackGet = await fetch(`${baseUrl}/api/media/med_legacy_cover`);
     expect(fallbackGet.status).toBe(200);
     expect(Buffer.from(await fallbackGet.arrayBuffer())).toEqual(TINY_PNG);
 
-    // 4. Delete removes Cloudinary object + SQLite row
+    // 4. Delete removes Cloudinary object + Firestore metadata doc
     const delRes = await fetch(`${baseUrl}${asset.url}`, {
       method: 'DELETE',
       headers: { Authorization: `Bearer ${orgToken}` },
@@ -200,24 +218,31 @@ describe('Cloudinary Media Storage Integration, Security & Migration', () => {
     expect(stored.has(`auction-hub/events/evt_iete_electronic_auction/QUESTION_IMAGE/${asset.id}`)).toBe(
       false,
     );
-    expect(db.prepare(`SELECT id FROM media_assets WHERE id = ?`).get(asset.id)).toBeUndefined();
+    expect((await db.collection(COLLECTIONS.mediaAssets).doc(asset.id).get()).exists).toBe(false);
 
     // 5. Migrate remaining local PNG + SVG assets into Cloudinary preserving local rollback copies
+    const sqliteDb = createDatabase(':memory:');
+    sqliteDbs.push(sqliteDb);
+    sqliteDb.exec('PRAGMA foreign_keys = OFF;');
+    sqliteDb.prepare(
+      `INSERT INTO media_assets (id, owner_user_id, event_id, kind, mime_type, original_name, size_bytes, width, height, focal_x, focal_y, storage_key, storage_provider, created_at)
+       VALUES ('med_legacy_cover', 'usr_iete_organizer', 'evt_iete_electronic_auction', 'EVENT_COVER', 'image/png', 'legacy.png', ?, 16, 16, 50, 50, ?, 'local', '2026-01-01')`,
+    ).run(TINY_PNG.length, legacyKey);
     const legacySvgKey = 'med_legacy_svg.svg';
     writeMediaFile(tmpDir, legacySvgKey, TINY_SVG);
-    db.prepare(
+    sqliteDb.prepare(
       `INSERT INTO media_assets (id, owner_user_id, event_id, kind, mime_type, original_name, size_bytes, width, height, focal_x, focal_y, storage_key, storage_provider, created_at)
        VALUES ('med_legacy_svg', 'usr_iete_organizer', 'evt_iete_electronic_auction', 'QUESTION_IMAGE', 'image/svg+xml', 'diag.svg', ?, 64, 64, 50, 50, ?, 'local', '2026-01-01')`,
     ).run(TINY_SVG.length, legacySvgKey);
 
-    const migration = await migrateLocalMediaToCloudStorage(db, tmpDir, cloudinaryStorage);
+    const migration = await migrateLocalMediaToCloudStorage(sqliteDb, tmpDir, cloudinaryStorage);
     expect(migration.targetProvider).toBe('cloudinary');
     expect(migration.migrated).toBe(migration.totalLocalAssets);
     expect(migration.failedIds).toEqual([]);
     expect(fs.existsSync(path.join(tmpDir, legacyKey))).toBe(true);
     expect(fs.existsSync(path.join(tmpDir, legacySvgKey))).toBe(true);
 
-    const migratedCover = db
+    const migratedCover = sqliteDb
       .prepare(`SELECT storage_provider, storage_path FROM media_assets WHERE id = 'med_legacy_cover'`)
       .get() as { storage_provider: string; storage_path: string };
     expect(migratedCover.storage_provider).toBe('cloudinary');

@@ -1,15 +1,16 @@
 import { Router } from 'express';
-import type { DatabaseSync } from 'node:sqlite';
 import { submitBidSchema } from '@auction-hub/shared';
 import { z } from 'zod';
-import { queryOne } from '../db/schema.js';
+import { COLLECTIONS, type FirestoreDb } from '../db/firestoreTypes.js';
 import {
+  asyncHandler,
   createRateLimiter,
   requireAuth,
   requirePortalRole,
   type AuthenticatedRequest,
 } from '../middleware/auth.js';
 import { getEventAccess } from '../middleware/eventAccess.js';
+import { publishEventSync } from '../realtime/eventSync.js';
 import type { RealtimeHub } from '../realtime/hub.js';
 import {
   DeadlineExpiredError,
@@ -19,6 +20,7 @@ import {
   endEventFromLiveRoom,
   getFilteredLiveState,
   lockRoundBids,
+  mapRoundDoc,
   pauseAuctionRound,
   processExpiredAnswerDeadline,
   processExpiredBiddingDeadline,
@@ -80,559 +82,651 @@ const recoveryAnswerSchema = z.object({
   timedOut: z.boolean().optional(),
 });
 
-export function createAuctionRouter(db: DatabaseSync, hub?: RealtimeHub) {
+export function createAuctionRouter(db: FirestoreDb, hub?: RealtimeHub) {
   const router = Router({ mergeParams: true });
   const bidLimiter = createRateLimiter({ windowMs: 10_000, maxRequests: 25 });
 
-  const broadcast = (eventId: string, reason: string) => {
-    hub?.broadcastEventSync(eventId, reason);
+  const broadcast = async (eventId: string, reason: string) => {
+    await publishEventSync(db, eventId, reason, hub);
   };
 
-  router.get('/state', (req: AuthenticatedRequest, res) => {
-    if (req.user?.platformRole === 'CREATOR') {
-      res.status(403).json({
-        error: 'Platform Owner monitoring is restricted to metadata and logs via the Creator Portal.',
-      });
-      return;
-    }
-    const eventId = String(req.params.eventId);
-    const access = getEventAccess(db, eventId, req.user);
-    if (!access) {
-      res.status(404).json({ error: 'Event not found.' });
-      return;
-    }
-    if (!access.canView) {
-      res.status(403).json({ error: 'Access denied for this private event.' });
-      return;
-    }
-
-    const state = getFilteredLiveState(db, access.event, {
-      role: access.role,
-      canManageQuestions: access.hasPermission('event:manage_questions'),
-      canOperateAuction: access.hasPermission('event:operate_auction'),
-      userId: req.user?.id,
-    });
-
-    res.json({
-      ...state,
-      myPermissions: access.permissions,
-    });
-  });
-
-  router.post('/rounds', requirePortalRole('ORGANIZER'), (req: AuthenticatedRequest, res) => {
-    const eventId = String(req.params.eventId);
-    const access = getEventAccess(db, eventId, req.user);
-    if (!access) {
-      res.status(404).json({ error: 'Event not found.' });
-      return;
-    }
-    if (!access.hasPermission('event:operate_auction')) {
-      res.status(403).json({ error: 'Only assigned event organizers can open rounds.' });
-      return;
-    }
-
-    const parsed = openRoundSchema.safeParse(req.body);
-    if (!parsed.success) {
-      res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid round parameters.' });
-      return;
-    }
-
-    try {
-      const round = startAuctionRound(db, {
-        event: access.event,
-        category: parsed.data.category,
-        difficulty: parsed.data.difficulty,
-        questionId: parsed.data.questionId,
-        selectionMode: parsed.data.selectionMode,
-        stageRound: parsed.data.stageRound,
-        authorizeReuse: parsed.data.authorizeReuse,
-        biddingTimeSeconds: parsed.data.biddingTimeSeconds,
-        actorUserId: req.user!.id,
-        actorRole: access.role ?? 'EVENT_ORGANIZER',
-      });
-      broadcast(eventId, 'ROUND_OPENED');
-      res.status(201).json({ round });
-    } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to open round.' });
-    }
-  });
-
-  router.post('/rounds/:roundId/bids', requirePortalRole('USER'), bidLimiter, (req: AuthenticatedRequest, res) => {
-    const eventId = String(req.params.eventId);
-    const roundId = String(req.params.roundId);
-    const access = getEventAccess(db, eventId, req.user);
-    if (!access) {
-      res.status(404).json({ error: 'Event not found.' });
-      return;
-    }
-    if (!access.hasPermission('event:submit_bid')) {
-      res.status(403).json({ error: 'Only registered Team Leads can submit official bids.' });
-      return;
-    }
-
-    const parsed = submitBidSchema.safeParse(req.body);
-    if (!parsed.success) {
-      res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid bid input.' });
-      return;
-    }
-
-    const membership = queryOne<{ team_id: string; role: string }>(
-      db,
-      `SELECT team_id, role FROM team_members WHERE event_id = ? AND user_id = ?`,
-      eventId,
-      req.user!.id,
-    );
-    if (!membership || membership.team_id !== parsed.data.teamId || membership.role !== 'TEAM_LEAD') {
-      res.status(403).json({ error: 'You may only submit bids for your own team as Team Lead.' });
-      return;
-    }
-
-    try {
-      const bid = submitTeamBid(db, {
-        event: access.event,
-        roundId,
-        teamId: parsed.data.teamId,
-        userId: req.user!.id,
-        amount: parsed.data.amount,
-        isPass: parsed.data.isPass,
-      });
-      broadcast(eventId, 'BID_SUBMITTED');
-      res.status(201).json({ bid });
-    } catch (err) {
-      if (err instanceof DeadlineExpiredError) {
-        const lockRes = processExpiredBiddingDeadline(db, access.event, roundId);
-        if (lockRes.processed) {
-          broadcast(eventId, 'BIDS_LOCKED');
-        }
-      }
-      res.status(400).json({ error: err instanceof Error ? err.message : 'Bid rejected.' });
-    }
-  });
-
-  router.post('/rounds/:roundId/lock-bids', requirePortalRole('ORGANIZER'), (req: AuthenticatedRequest, res) => {
-    const eventId = String(req.params.eventId);
-    const roundId = String(req.params.roundId);
-    const access = getEventAccess(db, eventId, req.user);
-    if (!access || !access.hasPermission('event:operate_auction')) {
-      res.status(403).json({ error: 'Organizer auctioneer permissions required.' });
-      return;
-    }
-    try {
-      const round = lockRoundBids(db, access.event, roundId, req.user!.id, access.role ?? 'EVENT_ADMIN');
-      broadcast(eventId, 'BIDS_LOCKED');
-      res.json({ round });
-    } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to lock bids.' });
-    }
-  });
-
-  router.post('/rounds/:roundId/reveal-bids', requirePortalRole('ORGANIZER'), (req: AuthenticatedRequest, res) => {
-    const eventId = String(req.params.eventId);
-    const roundId = String(req.params.roundId);
-    const access = getEventAccess(db, eventId, req.user);
-    if (!access || !access.hasPermission('event:operate_auction')) {
-      res.status(403).json({ error: 'Organizer auctioneer permissions required.' });
-      return;
-    }
-    try {
-      const round = revealRoundBids(db, access.event, roundId, req.user!.id, access.role ?? 'EVENT_ADMIN');
-      broadcast(eventId, 'BIDS_REVEALED');
-      res.json({ round });
-    } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to reveal bids.' });
-    }
-  });
-
-  router.post('/rounds/:roundId/reveal-question', requirePortalRole('ORGANIZER'), (req: AuthenticatedRequest, res) => {
-    const eventId = String(req.params.eventId);
-    const roundId = String(req.params.roundId);
-    const access = getEventAccess(db, eventId, req.user);
-    if (!access || !access.hasPermission('event:operate_auction')) {
-      res.status(403).json({ error: 'Auctioneer permissions required.' });
-      return;
-    }
-    try {
-      const round = revealRoundQuestion(
-        db,
-        access.event,
-        roundId,
-        req.user!.id,
-        access.role ?? 'EVENT_ADMIN',
-      );
-      broadcast(eventId, 'QUESTION_REVEALED');
-      res.json({ round });
-    } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to reveal question.' });
-    }
-  });
-
-  router.post('/rounds/:roundId/answer', requireAuth, (req: AuthenticatedRequest, res) => {
-    const eventId = String(req.params.eventId);
-    const roundId = String(req.params.roundId);
-    const access = getEventAccess(db, eventId, req.user);
-    if (!access) {
-      res.status(404).json({ error: 'Event not found.' });
-      return;
-    }
-
-    const parsed = answerSchema.safeParse(req.body);
-    if (!parsed.success) {
-      res.status(400).json({ error: 'Invalid answer payload.' });
-      return;
-    }
-
-    const isOperator =
-      req.user!.platformRole === 'ORGANIZER' && access.hasPermission('event:operate_auction');
-    if (!isOperator) {
-      // Allow ONLY the active answering Team Lead (User portal) to submit selectedOption
-      if (
-        req.user!.platformRole !== 'USER' ||
-        !access.hasPermission('event:submit_bid') ||
-        parsed.data.isCorrect !== undefined
-      ) {
-        res.status(403).json({ error: 'Only the active answering Team Lead or assigned Organizer can answer.' });
-        return;
-      }
-      const roundRow = queryOne<{ ranked_bidders_json: string; active_attempt_index: number }>(
-        db,
-        `SELECT ranked_bidders_json, active_attempt_index FROM auction_rounds WHERE id = ? AND event_id = ?`,
-        roundId,
-        eventId,
-      );
-      const membership = queryOne<{ team_id: string }>(
-        db,
-        `SELECT team_id FROM team_members WHERE event_id = ? AND user_id = ? AND role = 'TEAM_LEAD'`,
-        eventId,
-        req.user!.id,
-      );
-      const ranked = roundRow ? (JSON.parse(roundRow.ranked_bidders_json || '[]') as Array<{ teamId: string }>) : [];
-      const activeTeam = roundRow ? ranked[roundRow.active_attempt_index] : undefined;
-      if (!membership || !activeTeam || activeTeam.teamId !== membership.team_id) {
-        res.status(403).json({ error: 'It is not your team’s answering turn.' });
-        return;
-      }
-    }
-
-    try {
-      const round = submitRoundAnswer(db, {
-        event: access.event,
-        roundId,
-        actorUserId: req.user!.id,
-        actorRole: access.role ?? 'TEAM_LEAD',
-        selectedOption: parsed.data.selectedOption,
-        isCorrectOverride: parsed.data.isCorrect,
-        timedOut: parsed.data.timedOut,
-      });
-      broadcast(eventId, 'ANSWER_RESOLVED');
-      res.json({ round });
-    } catch (err) {
-      if (err instanceof DeadlineExpiredError) {
-        broadcast(eventId, 'ANSWER_TIMEOUT');
-      }
-      res.status(400).json({ error: err instanceof Error ? err.message : 'Answer failed.' });
-    }
-  });
-
-  router.post('/rounds/:roundId/check-timeout', (req: AuthenticatedRequest, res) => {
-    const eventId = String(req.params.eventId);
-    const roundId = String(req.params.roundId);
-    const access = getEventAccess(db, eventId, req.user);
-    if (!access || !access.canView) {
-      res.status(403).json({ error: 'Access denied.' });
-      return;
-    }
-    const bidResult = processExpiredBiddingDeadline(db, access.event, roundId);
-    if (bidResult.processed) {
-      broadcast(eventId, 'BIDS_LOCKED');
-      res.json(bidResult);
-      return;
-    }
-    const result = processExpiredAnswerDeadline(db, access.event, roundId);
-    if (result.processed) {
-      broadcast(eventId, 'ANSWER_TIMEOUT');
-    }
-    res.json(result);
-  });
-
-  router.post('/rounds/:roundId/reveal-answer', requirePortalRole('ORGANIZER'), (req: AuthenticatedRequest, res) => {
-    const eventId = String(req.params.eventId);
-    const roundId = String(req.params.roundId);
-    const access = getEventAccess(db, eventId, req.user);
-    if (!access) {
-      res.status(404).json({ error: 'Event not found.' });
-      return;
-    }
-    if (!access.hasPermission('event:operate_auction')) {
-      res.status(403).json({ error: 'Auctioneer permissions required.' });
-      return;
-    }
-    try {
-      const round = revealRoundAnswer(
-        db,
-        access.event,
-        roundId,
-        req.user!.id,
-        access.role ?? 'EVENT_ADMIN',
-      );
-      broadcast(eventId, 'ANSWER_REVEALED');
-      res.json({ round });
-    } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to reveal answer.' });
-    }
-  });
-
-  router.post('/rounds/:roundId/complete-round', requirePortalRole('ORGANIZER'), (req: AuthenticatedRequest, res) => {
-    const eventId = String(req.params.eventId);
-    const roundId = String(req.params.roundId);
-    const access = getEventAccess(db, eventId, req.user);
-    if (!access || !access.hasPermission('event:operate_auction')) {
-      res.status(403).json({ error: 'Auctioneer permissions required.' });
-      return;
-    }
-    try {
-      const result = completeRoundWithBonuses(
-        db,
-        access.event,
-        roundId,
-        req.user!.id,
-        access.role ?? 'EVENT_ADMIN',
-      );
-      broadcast(eventId, 'ROUND_COMPLETED');
-      res.json(result);
-    } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to complete round.' });
-    }
-  });
-
-  router.post('/rounds/:roundId/pause', requirePortalRole('ORGANIZER'), (req: AuthenticatedRequest, res) => {
-    const eventId = String(req.params.eventId);
-    const roundId = String(req.params.roundId);
-    const access = getEventAccess(db, eventId, req.user);
-    if (!access || !access.hasPermission('event:operate_auction')) {
-      res.status(403).json({ error: 'Auctioneer permissions required.' });
-      return;
-    }
-    try {
-      const round = pauseAuctionRound(
-        db,
-        access.event,
-        roundId,
-        req.user!.id,
-        access.role ?? 'EVENT_ADMIN',
-      );
-      broadcast(eventId, 'ROUND_PAUSED');
-      res.json({ ok: true, round });
-    } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to pause round.' });
-    }
-  });
-
-  router.post('/rounds/:roundId/resume', requirePortalRole('ORGANIZER'), (req: AuthenticatedRequest, res) => {
-    const eventId = String(req.params.eventId);
-    const roundId = String(req.params.roundId);
-    const access = getEventAccess(db, eventId, req.user);
-    if (!access || !access.hasPermission('event:operate_auction')) {
-      res.status(403).json({ error: 'Auctioneer permissions required.' });
-      return;
-    }
-    try {
-      const round = resumeAuctionRound(
-        db,
-        access.event,
-        roundId,
-        req.user!.id,
-        access.role ?? 'EVENT_ADMIN',
-      );
-      broadcast(eventId, 'ROUND_RESUMED');
-      res.json({ ok: true, round });
-    } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to resume round.' });
-    }
-  });
-
-  router.post('/rounds/:roundId/end-turn', requirePortalRole('ORGANIZER'), (req: AuthenticatedRequest, res) => {
-    const eventId = String(req.params.eventId);
-    const roundId = String(req.params.roundId);
-    const access = getEventAccess(db, eventId, req.user);
-    if (!access || !access.hasPermission('event:operate_auction')) {
-      res.status(403).json({ error: 'Auctioneer permissions required.' });
-      return;
-    }
-    const parsed = confirmActionSchema.safeParse(req.body);
-    if (!parsed.success) {
-      res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Confirmation required.' });
-      return;
-    }
-    try {
-      const round = endActiveQuestionTurn(db, {
-        event: access.event,
-        roundId,
-        actorUserId: req.user!.id,
-        actorRole: access.role ?? 'EVENT_ORGANIZER',
-      });
-      broadcast(eventId, 'ROUND_ENDED_MANUALLY');
-      res.json({ ok: true, round });
-    } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to end current round turn.' });
-    }
-  });
-
-  router.post('/stage', requirePortalRole('ORGANIZER'), (req: AuthenticatedRequest, res) => {
-    const eventId = String(req.params.eventId);
-    const access = getEventAccess(db, eventId, req.user);
-    if (!access || !access.hasPermission('event:operate_auction')) {
-      res.status(403).json({ error: 'Only authorized organizers can switch rounds.' });
-      return;
-    }
-    const parsed = changeStageSchema.safeParse(req.body);
-    if (!parsed.success) {
-      res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid stage transition.' });
-      return;
-    }
-    try {
-      const result = changeEventStageRound(db, {
-        event: access.event,
-        targetStageRound: parsed.data.targetStageRound,
-        skipRemaining: parsed.data.skipRemaining,
-        actorUserId: req.user!.id,
-        actorRole: access.role ?? 'EVENT_ORGANIZER',
-      });
-      broadcast(eventId, 'STAGE_CHANGED');
-      res.json(result);
-    } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to switch round.' });
-    }
-  });
-
-  router.post('/questions/:questionId/skip', requirePortalRole('ORGANIZER'), (req: AuthenticatedRequest, res) => {
-    const eventId = String(req.params.eventId);
-    const questionId = String(req.params.questionId);
-    const access = getEventAccess(db, eventId, req.user);
-    if (!access || !access.hasPermission('event:operate_auction')) {
-      res.status(403).json({ error: 'Only authorized organizers can skip or restore questions.' });
-      return;
-    }
-    const parsed = skipQuestionSchema.safeParse(req.body);
-    if (!parsed.success) {
-      res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Confirmation required.' });
-      return;
-    }
-    try {
-      const result = skipQuestionInRound(db, {
-        event: access.event,
-        questionId,
-        unskip: parsed.data.unskip,
-        stageRound: parsed.data.stageRound,
-        actorUserId: req.user!.id,
-        actorRole: access.role ?? 'EVENT_ORGANIZER',
-      });
-      broadcast(eventId, 'QUESTION_SKIPPED');
-      res.json(result);
-    } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to update question status.' });
-    }
-  });
-
-  router.post('/end-event', requirePortalRole('ORGANIZER'), (req: AuthenticatedRequest, res) => {
-    const eventId = String(req.params.eventId);
-    const access = getEventAccess(db, eventId, req.user);
-    if (!access || !access.hasPermission('event:operate_auction')) {
-      res.status(403).json({ error: 'Only authorized organizers can end the event.' });
-      return;
-    }
-    const parsed = confirmActionSchema.safeParse(req.body);
-    if (!parsed.success) {
-      res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Confirmation required.' });
-      return;
-    }
-    try {
-      const result = endEventFromLiveRoom(db, {
-        event: access.event,
-        actorUserId: req.user!.id,
-        actorRole: access.role ?? 'EVENT_ORGANIZER',
-      });
-      broadcast(eventId, 'EVENT_ENDED');
-      res.json(result);
-    } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to end event.' });
-    }
-  });
-
-  router.post('/recovery/spin', requireAuth, (req: AuthenticatedRequest, res) => {
-    const eventId = String(req.params.eventId);
-    const access = getEventAccess(db, eventId, req.user);
-    if (!access) {
-      res.status(404).json({ error: 'Event not found.' });
-      return;
-    }
-
-    const teamId = String((req.body as { teamId?: string }).teamId ?? '');
-    const isOperator =
-      req.user!.platformRole === 'ORGANIZER' && access.hasPermission('event:operate_auction');
-    if (!isOperator) {
-      const membership = queryOne<{ team_id: string; role: string }>(
-        db,
-        `SELECT team_id, role FROM team_members WHERE event_id = ? AND user_id = ?`,
-        eventId,
-        req.user!.id,
-      );
-      if (
-        req.user!.platformRole !== 'USER' ||
-        !membership ||
-        membership.team_id !== teamId ||
-        membership.role !== 'TEAM_LEAD'
-      ) {
+  router.get(
+    '/state',
+    asyncHandler(async (req: AuthenticatedRequest, res) => {
+      if (req.user?.platformRole === 'CREATOR') {
         res.status(403).json({
-          error: 'Only the eligible Team Lead or assigned Organizer can activate recovery.',
+          error:
+            'Platform Owner monitoring is restricted to metadata and logs via the Creator Portal.',
         });
         return;
       }
-    }
-
-    try {
-      const result = spinRecoveryWheel(db, access.event, teamId, req.user!.id);
-      broadcast(eventId, 'RECOVERY_SPUN');
-      res.json(result);
-    } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'Recovery spin failed.' });
-    }
-  });
-
-  router.post('/recovery/answer', requireAuth, (req: AuthenticatedRequest, res) => {
-    const eventId = String(req.params.eventId);
-    const access = getEventAccess(db, eventId, req.user);
-    if (!access) {
-      res.status(404).json({ error: 'Event not found.' });
-      return;
-    }
-
-    const parsed = recoveryAnswerSchema.safeParse(req.body);
-    if (!parsed.success) {
-      res.status(400).json({ error: 'Invalid recovery answer.' });
-      return;
-    }
-
-    try {
-      const result = resolveRecoveryAnswer(db, {
-        event: access.event,
-        teamId: parsed.data.teamId,
-        questionId: parsed.data.questionId,
-        selectedOption: parsed.data.selectedOption,
-        isCorrectOverride: access.hasPermission('event:operate_auction')
-          ? parsed.data.isCorrect
-          : undefined,
-        timedOut: parsed.data.timedOut,
-        actorUserId: req.user!.id,
-      });
-      broadcast(eventId, 'RECOVERY_RESOLVED');
-      res.json(result);
-    } catch (err) {
-      if (err instanceof DeadlineExpiredError) {
-        broadcast(eventId, 'RECOVERY_EXPIRED');
+      const eventId = String(req.params.eventId);
+      const access = await getEventAccess(db, eventId, req.user);
+      if (!access) {
+        res.status(404).json({ error: 'Event not found.' });
+        return;
       }
-      res.status(400).json({ error: err instanceof Error ? err.message : 'Recovery answer failed.' });
-    }
-  });
+      if (!access.canView) {
+        res.status(403).json({ error: 'Access denied for this private event.' });
+        return;
+      }
+
+      const state = await getFilteredLiveState(db, access.event, {
+        role: access.role,
+        canManageQuestions: access.hasPermission('event:manage_questions'),
+        canOperateAuction: access.hasPermission('event:operate_auction'),
+        userId: req.user?.id,
+      });
+
+      res.json({
+        ...state,
+        myPermissions: access.permissions,
+      });
+    }),
+  );
+
+  router.post(
+    '/rounds',
+    requirePortalRole('ORGANIZER'),
+    asyncHandler(async (req: AuthenticatedRequest, res) => {
+      const eventId = String(req.params.eventId);
+      const access = await getEventAccess(db, eventId, req.user);
+      if (!access) {
+        res.status(404).json({ error: 'Event not found.' });
+        return;
+      }
+      if (!access.hasPermission('event:operate_auction')) {
+        res.status(403).json({ error: 'Only assigned event organizers can open rounds.' });
+        return;
+      }
+
+      const parsed = openRoundSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid round parameters.' });
+        return;
+      }
+
+      try {
+        const round = await startAuctionRound(db, {
+          event: access.event,
+          category: parsed.data.category,
+          difficulty: parsed.data.difficulty,
+          questionId: parsed.data.questionId,
+          selectionMode: parsed.data.selectionMode,
+          stageRound: parsed.data.stageRound,
+          authorizeReuse: parsed.data.authorizeReuse,
+          biddingTimeSeconds: parsed.data.biddingTimeSeconds,
+          actorUserId: req.user!.id,
+          actorRole: access.role ?? 'EVENT_ORGANIZER',
+        });
+        await broadcast(eventId, 'ROUND_OPENED');
+        res.status(201).json({ round });
+      } catch (err) {
+        res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to open round.' });
+      }
+    }),
+  );
+
+  router.post(
+    '/rounds/:roundId/bids',
+    requirePortalRole('USER'),
+    bidLimiter,
+    asyncHandler(async (req: AuthenticatedRequest, res) => {
+      const eventId = String(req.params.eventId);
+      const roundId = String(req.params.roundId);
+      const access = await getEventAccess(db, eventId, req.user);
+      if (!access) {
+        res.status(404).json({ error: 'Event not found.' });
+        return;
+      }
+      if (!access.hasPermission('event:submit_bid')) {
+        res.status(403).json({ error: 'Only registered Team Leads can submit official bids.' });
+        return;
+      }
+
+      const parsed = submitBidSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid bid input.' });
+        return;
+      }
+
+      const tmSnap = await db
+        .collection(COLLECTIONS.teamMembers)
+        .doc(`${eventId}_${req.user!.id}`)
+        .get();
+      const membership = tmSnap.exists ? tmSnap.data() : undefined;
+      if (
+        !membership ||
+        membership.teamId !== parsed.data.teamId ||
+        membership.role !== 'TEAM_LEAD'
+      ) {
+        res.status(403).json({ error: 'You may only submit bids for your own team as Team Lead.' });
+        return;
+      }
+
+      try {
+        const bid = await submitTeamBid(db, {
+          event: access.event,
+          roundId,
+          teamId: parsed.data.teamId,
+          userId: req.user!.id,
+          amount: parsed.data.amount,
+          isPass: parsed.data.isPass,
+        });
+        await broadcast(eventId, 'BID_SUBMITTED');
+        res.status(201).json({ bid });
+      } catch (err) {
+        if (err instanceof DeadlineExpiredError) {
+          const lockRes = await processExpiredBiddingDeadline(db, access.event, roundId);
+          if (lockRes.processed) {
+            await broadcast(eventId, 'BIDS_LOCKED');
+          }
+        }
+        res.status(400).json({ error: err instanceof Error ? err.message : 'Bid rejected.' });
+      }
+    }),
+  );
+
+  router.post(
+    '/rounds/:roundId/lock-bids',
+    requirePortalRole('ORGANIZER'),
+    asyncHandler(async (req: AuthenticatedRequest, res) => {
+      const eventId = String(req.params.eventId);
+      const roundId = String(req.params.roundId);
+      const access = await getEventAccess(db, eventId, req.user);
+      if (!access || !access.hasPermission('event:operate_auction')) {
+        res.status(403).json({ error: 'Organizer auctioneer permissions required.' });
+        return;
+      }
+      try {
+        const round = await lockRoundBids(
+          db,
+          access.event,
+          roundId,
+          req.user!.id,
+          access.role ?? 'EVENT_ADMIN',
+        );
+        await broadcast(eventId, 'BIDS_LOCKED');
+        res.json({ round });
+      } catch (err) {
+        res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to lock bids.' });
+      }
+    }),
+  );
+
+  router.post(
+    '/rounds/:roundId/reveal-bids',
+    requirePortalRole('ORGANIZER'),
+    asyncHandler(async (req: AuthenticatedRequest, res) => {
+      const eventId = String(req.params.eventId);
+      const roundId = String(req.params.roundId);
+      const access = await getEventAccess(db, eventId, req.user);
+      if (!access || !access.hasPermission('event:operate_auction')) {
+        res.status(403).json({ error: 'Organizer auctioneer permissions required.' });
+        return;
+      }
+      try {
+        const round = await revealRoundBids(
+          db,
+          access.event,
+          roundId,
+          req.user!.id,
+          access.role ?? 'EVENT_ADMIN',
+        );
+        await broadcast(eventId, 'BIDS_REVEALED');
+        res.json({ round });
+      } catch (err) {
+        res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to reveal bids.' });
+      }
+    }),
+  );
+
+  router.post(
+    '/rounds/:roundId/reveal-question',
+    requirePortalRole('ORGANIZER'),
+    asyncHandler(async (req: AuthenticatedRequest, res) => {
+      const eventId = String(req.params.eventId);
+      const roundId = String(req.params.roundId);
+      const access = await getEventAccess(db, eventId, req.user);
+      if (!access || !access.hasPermission('event:operate_auction')) {
+        res.status(403).json({ error: 'Auctioneer permissions required.' });
+        return;
+      }
+      try {
+        const round = await revealRoundQuestion(
+          db,
+          access.event,
+          roundId,
+          req.user!.id,
+          access.role ?? 'EVENT_ADMIN',
+        );
+        await broadcast(eventId, 'QUESTION_REVEALED');
+        res.json({ round });
+      } catch (err) {
+        res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to reveal question.' });
+      }
+    }),
+  );
+
+  router.post(
+    '/rounds/:roundId/answer',
+    requireAuth,
+    asyncHandler(async (req: AuthenticatedRequest, res) => {
+      const eventId = String(req.params.eventId);
+      const roundId = String(req.params.roundId);
+      const access = await getEventAccess(db, eventId, req.user);
+      if (!access) {
+        res.status(404).json({ error: 'Event not found.' });
+        return;
+      }
+
+      const parsed = answerSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Invalid answer payload.' });
+        return;
+      }
+
+      const isOperator =
+        req.user!.platformRole === 'ORGANIZER' && access.hasPermission('event:operate_auction');
+      if (!isOperator) {
+        if (
+          req.user!.platformRole !== 'USER' ||
+          !access.hasPermission('event:submit_bid') ||
+          parsed.data.isCorrect !== undefined
+        ) {
+          res.status(403).json({
+            error: 'Only the active answering Team Lead or assigned Organizer can answer.',
+          });
+          return;
+        }
+        const [roundSnap, tmSnap] = await Promise.all([
+          db.collection(COLLECTIONS.auctionRounds).doc(roundId).get(),
+          db.collection(COLLECTIONS.teamMembers).doc(`${eventId}_${req.user!.id}`).get(),
+        ]);
+        const roundObj =
+          roundSnap.exists && roundSnap.data()?.eventId === eventId
+            ? mapRoundDoc(roundSnap.data()!, roundSnap.id)
+            : null;
+        const membership = tmSnap.exists ? tmSnap.data() : undefined;
+        const activeTeam = roundObj
+          ? roundObj.rankedBidders[roundObj.activeAttemptIndex]
+          : undefined;
+        if (
+          !membership ||
+          membership.role !== 'TEAM_LEAD' ||
+          !activeTeam ||
+          activeTeam.teamId !== membership.teamId
+        ) {
+          res.status(403).json({ error: 'It is not your team’s answering turn.' });
+          return;
+        }
+      }
+
+      try {
+        const round = await submitRoundAnswer(db, {
+          event: access.event,
+          roundId,
+          actorUserId: req.user!.id,
+          actorRole: access.role ?? 'TEAM_LEAD',
+          selectedOption: parsed.data.selectedOption,
+          isCorrectOverride: parsed.data.isCorrect,
+          timedOut: parsed.data.timedOut,
+        });
+        await broadcast(eventId, 'ANSWER_RESOLVED');
+        res.json({ round });
+      } catch (err) {
+        if (err instanceof DeadlineExpiredError) {
+          await broadcast(eventId, 'ANSWER_TIMEOUT');
+        }
+        res.status(400).json({ error: err instanceof Error ? err.message : 'Answer failed.' });
+      }
+    }),
+  );
+
+  router.post(
+    '/rounds/:roundId/check-timeout',
+    asyncHandler(async (req: AuthenticatedRequest, res) => {
+      const eventId = String(req.params.eventId);
+      const roundId = String(req.params.roundId);
+      const access = await getEventAccess(db, eventId, req.user);
+      if (!access || !access.canView) {
+        res.status(403).json({ error: 'Access denied.' });
+        return;
+      }
+      const bidResult = await processExpiredBiddingDeadline(db, access.event, roundId);
+      if (bidResult.processed) {
+        await broadcast(eventId, 'BIDS_LOCKED');
+        res.json(bidResult);
+        return;
+      }
+      const result = await processExpiredAnswerDeadline(db, access.event, roundId);
+      if (result.processed) {
+        await broadcast(eventId, 'ANSWER_TIMEOUT');
+      }
+      res.json(result);
+    }),
+  );
+
+  router.post(
+    '/rounds/:roundId/reveal-answer',
+    requirePortalRole('ORGANIZER'),
+    asyncHandler(async (req: AuthenticatedRequest, res) => {
+      const eventId = String(req.params.eventId);
+      const roundId = String(req.params.roundId);
+      const access = await getEventAccess(db, eventId, req.user);
+      if (!access) {
+        res.status(404).json({ error: 'Event not found.' });
+        return;
+      }
+      if (!access.hasPermission('event:operate_auction')) {
+        res.status(403).json({ error: 'Auctioneer permissions required.' });
+        return;
+      }
+      try {
+        const round = await revealRoundAnswer(
+          db,
+          access.event,
+          roundId,
+          req.user!.id,
+          access.role ?? 'EVENT_ADMIN',
+        );
+        await broadcast(eventId, 'ANSWER_REVEALED');
+        res.json({ round });
+      } catch (err) {
+        res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to reveal answer.' });
+      }
+    }),
+  );
+
+  router.post(
+    '/rounds/:roundId/complete-round',
+    requirePortalRole('ORGANIZER'),
+    asyncHandler(async (req: AuthenticatedRequest, res) => {
+      const eventId = String(req.params.eventId);
+      const roundId = String(req.params.roundId);
+      const access = await getEventAccess(db, eventId, req.user);
+      if (!access || !access.hasPermission('event:operate_auction')) {
+        res.status(403).json({ error: 'Auctioneer permissions required.' });
+        return;
+      }
+      try {
+        const result = await completeRoundWithBonuses(
+          db,
+          access.event,
+          roundId,
+          req.user!.id,
+          access.role ?? 'EVENT_ADMIN',
+        );
+        await broadcast(eventId, 'ROUND_COMPLETED');
+        res.json(result);
+      } catch (err) {
+        res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to complete round.' });
+      }
+    }),
+  );
+
+  router.post(
+    '/rounds/:roundId/pause',
+    requirePortalRole('ORGANIZER'),
+    asyncHandler(async (req: AuthenticatedRequest, res) => {
+      const eventId = String(req.params.eventId);
+      const roundId = String(req.params.roundId);
+      const access = await getEventAccess(db, eventId, req.user);
+      if (!access || !access.hasPermission('event:operate_auction')) {
+        res.status(403).json({ error: 'Auctioneer permissions required.' });
+        return;
+      }
+      try {
+        const round = await pauseAuctionRound(
+          db,
+          access.event,
+          roundId,
+          req.user!.id,
+          access.role ?? 'EVENT_ADMIN',
+        );
+        await broadcast(eventId, 'ROUND_PAUSED');
+        res.json({ ok: true, round });
+      } catch (err) {
+        res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to pause round.' });
+      }
+    }),
+  );
+
+  router.post(
+    '/rounds/:roundId/resume',
+    requirePortalRole('ORGANIZER'),
+    asyncHandler(async (req: AuthenticatedRequest, res) => {
+      const eventId = String(req.params.eventId);
+      const roundId = String(req.params.roundId);
+      const access = await getEventAccess(db, eventId, req.user);
+      if (!access || !access.hasPermission('event:operate_auction')) {
+        res.status(403).json({ error: 'Auctioneer permissions required.' });
+        return;
+      }
+      try {
+        const round = await resumeAuctionRound(
+          db,
+          access.event,
+          roundId,
+          req.user!.id,
+          access.role ?? 'EVENT_ADMIN',
+        );
+        await broadcast(eventId, 'ROUND_RESUMED');
+        res.json({ ok: true, round });
+      } catch (err) {
+        res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to resume round.' });
+      }
+    }),
+  );
+
+  router.post(
+    '/rounds/:roundId/end-turn',
+    requirePortalRole('ORGANIZER'),
+    asyncHandler(async (req: AuthenticatedRequest, res) => {
+      const eventId = String(req.params.eventId);
+      const roundId = String(req.params.roundId);
+      const access = await getEventAccess(db, eventId, req.user);
+      if (!access || !access.hasPermission('event:operate_auction')) {
+        res.status(403).json({ error: 'Auctioneer permissions required.' });
+        return;
+      }
+      const parsed = confirmActionSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Confirmation required.' });
+        return;
+      }
+      try {
+        const round = await endActiveQuestionTurn(db, {
+          event: access.event,
+          roundId,
+          actorUserId: req.user!.id,
+          actorRole: access.role ?? 'EVENT_ORGANIZER',
+        });
+        await broadcast(eventId, 'ROUND_ENDED_MANUALLY');
+        res.json({ ok: true, round });
+      } catch (err) {
+        res.status(400).json({
+          error: err instanceof Error ? err.message : 'Failed to end current round turn.',
+        });
+      }
+    }),
+  );
+
+  router.post(
+    '/stage',
+    requirePortalRole('ORGANIZER'),
+    asyncHandler(async (req: AuthenticatedRequest, res) => {
+      const eventId = String(req.params.eventId);
+      const access = await getEventAccess(db, eventId, req.user);
+      if (!access || !access.hasPermission('event:operate_auction')) {
+        res.status(403).json({ error: 'Only authorized organizers can switch rounds.' });
+        return;
+      }
+      const parsed = changeStageSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid stage transition.' });
+        return;
+      }
+      try {
+        const result = await changeEventStageRound(db, {
+          event: access.event,
+          targetStageRound: parsed.data.targetStageRound,
+          skipRemaining: parsed.data.skipRemaining,
+          actorUserId: req.user!.id,
+          actorRole: access.role ?? 'EVENT_ORGANIZER',
+        });
+        await broadcast(eventId, 'STAGE_CHANGED');
+        res.json(result);
+      } catch (err) {
+        res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to switch round.' });
+      }
+    }),
+  );
+
+  router.post(
+    '/questions/:questionId/skip',
+    requirePortalRole('ORGANIZER'),
+    asyncHandler(async (req: AuthenticatedRequest, res) => {
+      const eventId = String(req.params.eventId);
+      const questionId = String(req.params.questionId);
+      const access = await getEventAccess(db, eventId, req.user);
+      if (!access || !access.hasPermission('event:operate_auction')) {
+        res.status(403).json({ error: 'Only authorized organizers can skip or restore questions.' });
+        return;
+      }
+      const parsed = skipQuestionSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Confirmation required.' });
+        return;
+      }
+      try {
+        const result = await skipQuestionInRound(db, {
+          event: access.event,
+          questionId,
+          unskip: parsed.data.unskip,
+          stageRound: parsed.data.stageRound,
+          actorUserId: req.user!.id,
+          actorRole: access.role ?? 'EVENT_ORGANIZER',
+        });
+        await broadcast(eventId, 'QUESTION_SKIPPED');
+        res.json(result);
+      } catch (err) {
+        res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to update question status.' });
+      }
+    }),
+  );
+
+  router.post(
+    '/end-event',
+    requirePortalRole('ORGANIZER'),
+    asyncHandler(async (req: AuthenticatedRequest, res) => {
+      const eventId = String(req.params.eventId);
+      const access = await getEventAccess(db, eventId, req.user);
+      if (!access || !access.hasPermission('event:operate_auction')) {
+        res.status(403).json({ error: 'Only authorized organizers can end the event.' });
+        return;
+      }
+      const parsed = confirmActionSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Confirmation required.' });
+        return;
+      }
+      try {
+        const result = await endEventFromLiveRoom(db, {
+          event: access.event,
+          actorUserId: req.user!.id,
+          actorRole: access.role ?? 'EVENT_ORGANIZER',
+        });
+        await broadcast(eventId, 'EVENT_ENDED');
+        res.json(result);
+      } catch (err) {
+        res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to end event.' });
+      }
+    }),
+  );
+
+  router.post(
+    '/recovery/spin',
+    requireAuth,
+    asyncHandler(async (req: AuthenticatedRequest, res) => {
+      const eventId = String(req.params.eventId);
+      const access = await getEventAccess(db, eventId, req.user);
+      if (!access) {
+        res.status(404).json({ error: 'Event not found.' });
+        return;
+      }
+
+      const teamId = String((req.body as { teamId?: string }).teamId ?? '');
+      const isOperator =
+        req.user!.platformRole === 'ORGANIZER' && access.hasPermission('event:operate_auction');
+      if (!isOperator) {
+        const tmSnap = await db
+          .collection(COLLECTIONS.teamMembers)
+          .doc(`${eventId}_${req.user!.id}`)
+          .get();
+        const membership = tmSnap.exists ? tmSnap.data() : undefined;
+        if (
+          req.user!.platformRole !== 'USER' ||
+          !membership ||
+          membership.teamId !== teamId ||
+          membership.role !== 'TEAM_LEAD'
+        ) {
+          res.status(403).json({
+            error: 'Only the eligible Team Lead or assigned Organizer can activate recovery.',
+          });
+          return;
+        }
+      }
+
+      try {
+        const result = await spinRecoveryWheel(db, access.event, teamId, req.user!.id);
+        await broadcast(eventId, 'RECOVERY_SPUN');
+        res.json(result);
+      } catch (err) {
+        res.status(400).json({ error: err instanceof Error ? err.message : 'Recovery spin failed.' });
+      }
+    }),
+  );
+
+  router.post(
+    '/recovery/answer',
+    requireAuth,
+    asyncHandler(async (req: AuthenticatedRequest, res) => {
+      const eventId = String(req.params.eventId);
+      const access = await getEventAccess(db, eventId, req.user);
+      if (!access) {
+        res.status(404).json({ error: 'Event not found.' });
+        return;
+      }
+
+      const parsed = recoveryAnswerSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Invalid recovery answer.' });
+        return;
+      }
+
+      try {
+        const result = await resolveRecoveryAnswer(db, {
+          event: access.event,
+          teamId: parsed.data.teamId,
+          questionId: parsed.data.questionId,
+          selectedOption: parsed.data.selectedOption,
+          isCorrectOverride: access.hasPermission('event:operate_auction')
+            ? parsed.data.isCorrect
+            : undefined,
+          timedOut: parsed.data.timedOut,
+          actorUserId: req.user!.id,
+        });
+        await broadcast(eventId, 'RECOVERY_RESOLVED');
+        res.json(result);
+      } catch (err) {
+        if (err instanceof DeadlineExpiredError) {
+          await broadcast(eventId, 'RECOVERY_EXPIRED');
+        }
+        res.status(400).json({ error: err instanceof Error ? err.message : 'Recovery answer failed.' });
+      }
+    }),
+  );
 
   return router;
 }

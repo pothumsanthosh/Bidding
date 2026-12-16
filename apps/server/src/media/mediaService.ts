@@ -1,8 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import type { DatabaseSync } from 'node:sqlite';
 import type { MediaAssetKind, User } from '@auction-hub/shared';
-import { queryOne } from '../db/schema.js';
+import { COLLECTIONS, type FirestoreDb } from '../db/firestoreTypes.js';
 import { getEventAccess } from '../middleware/eventAccess.js';
 
 export const MAX_IMAGE_BYTES = 5 * 1024 * 1024; // 5 MB
@@ -17,29 +16,55 @@ export interface ValidatedImageInfo {
   sizeBytes: number;
 }
 
-export interface DbMediaAssetRow {
+export interface MediaAssetDoc {
   id: string;
-  owner_user_id: string;
-  event_id: string | null;
-  question_id: string | null;
-  team_id: string | null;
+  ownerUserId: string;
+  eventId: string | null;
+  questionId: string | null;
+  teamId: string | null;
   kind: MediaAssetKind;
-  mime_type: string;
-  original_name: string;
-  size_bytes: number;
+  mimeType: string;
+  originalName: string;
+  sizeBytes: number;
   width: number;
   height: number;
-  focal_x: number;
-  focal_y: number;
-  storage_key: string;
-  storage_provider?: string;
-  storage_path?: string | null;
-  created_at: string;
+  focalX: number;
+  focalY: number;
+  storageKey: string;
+  storageProvider?: string;
+  storagePath?: string | null;
+  inlineSvg?: string | null;
+  createdAt: string;
+}
+
+// Keep DbMediaAssetRow alias normalized via getter helper for backward compatibility
+export type DbMediaAssetRow = MediaAssetDoc;
+
+export function mapMediaAssetDoc(doc: Record<string, unknown>, idFallback?: string): MediaAssetDoc {
+  return {
+    id: String(doc.id ?? idFallback ?? ''),
+    ownerUserId: String(doc.ownerUserId ?? doc.owner_user_id ?? ''),
+    eventId: (doc.eventId ?? doc.event_id ?? null) as string | null,
+    questionId: (doc.questionId ?? doc.question_id ?? null) as string | null,
+    teamId: (doc.teamId ?? doc.team_id ?? null) as string | null,
+    kind: (doc.kind ?? 'EVENT_COVER') as MediaAssetKind,
+    mimeType: String(doc.mimeType ?? doc.mime_type ?? 'image/png'),
+    originalName: String(doc.originalName ?? doc.original_name ?? 'image.png'),
+    sizeBytes: Number(doc.sizeBytes ?? doc.size_bytes ?? 0),
+    width: Number(doc.width ?? 0),
+    height: Number(doc.height ?? 0),
+    focalX: Number(doc.focalX ?? doc.focal_x ?? 50),
+    focalY: Number(doc.focalY ?? doc.focal_y ?? 50),
+    storageKey: String(doc.storageKey ?? doc.storage_key ?? ''),
+    storageProvider: (doc.storageProvider ?? doc.storage_provider) as string | undefined,
+    storagePath: (doc.storagePath ?? doc.storage_path ?? null) as string | null,
+    inlineSvg: (doc.inlineSvg ?? doc.inline_svg ?? null) as string | null,
+    createdAt: String(doc.createdAt ?? doc.created_at ?? ''),
+  };
 }
 
 function parsePngDimensions(buf: Buffer): { width: number; height: number } | null {
   if (buf.length < 24) return null;
-  // IHDR chunk starts at byte 12 ('IHDR'), width at 16, height at 20
   if (buf.toString('ascii', 12, 16) !== 'IHDR') return null;
   const width = buf.readUInt32BE(16);
   const height = buf.readUInt32BE(20);
@@ -62,7 +87,6 @@ function parseJpegDimensions(buf: Buffer): { width: number; height: number } | n
     if (offset + 4 > buf.length) break;
     const len = buf.readUInt16BE(offset + 2);
     if (len < 2 || offset + 2 + len > buf.length) break;
-    // SOF0..SOF3, SOF5..SOF7, SOF9..SOF11, SOF13..SOF15
     if (
       (marker >= 0xc0 && marker <= 0xc3) ||
       (marker >= 0xc5 && marker <= 0xc7) ||
@@ -112,7 +136,6 @@ export function validateAndInspectImage(
     throw new Error('Image exceeds the 5 MB file size limit.');
   }
 
-  // Reject HTML/SVG/text scripts disguised as images
   const headText = buffer.subarray(0, Math.min(256, buffer.length)).toString('utf8').trimStart();
   if (
     declaredMime?.includes('svg') ||
@@ -128,7 +151,6 @@ export function validateAndInspectImage(
   let ext: ValidatedImageInfo['ext'] | null = null;
   let dims: { width: number; height: number } | null = null;
 
-  // PNG: 89 50 4E 47 0D 0A 1A 0A
   if (
     buffer.length >= 8 &&
     buffer[0] === 0x89 &&
@@ -219,11 +241,19 @@ export function deleteMediaFile(mediaDir: string, storageKey: string) {
   }
 }
 
-export function canUserViewMediaAsset(
-  db: DatabaseSync,
-  asset: DbMediaAssetRow,
+const RELEASED_ROUND_STATUSES = new Set([
+  'QUESTION_REVEALED',
+  'FIRST_BIDDER_ANSWERING',
+  'SECOND_BIDDER_ANSWERING',
+  'AUCTION_COMPLETED',
+  'ROUND_COMPLETED',
+]);
+
+export async function canUserViewMediaAsset(
+  db: FirestoreDb,
+  asset: MediaAssetDoc,
   user: User | undefined,
-): { allowed: boolean; reason?: string } {
+): Promise<{ allowed: boolean; reason?: string }> {
   if (asset.kind === 'PLATFORM_LOGO' || asset.kind === 'USER_AVATAR') {
     return { allowed: true };
   }
@@ -236,9 +266,8 @@ export function canUserViewMediaAsset(
       };
     }
 
-    // Owning Organizer can always preview their own question images
-    if (asset.event_id) {
-      const access = getEventAccess(db, asset.event_id, user);
+    if (asset.eventId) {
+      const access = await getEventAccess(db, asset.eventId, user);
       if (!access) {
         return { allowed: false, reason: 'Associated event no longer exists.' };
       }
@@ -246,16 +275,19 @@ export function canUserViewMediaAsset(
         return { allowed: true };
       }
 
-      // Resolve associated question ID either directly or via images_json match
-      let questionId = asset.question_id;
+      let questionId = asset.questionId;
       if (!questionId) {
-        const linkedQ = queryOne<{ id: string }>(
-          db,
-          `SELECT id FROM questions WHERE event_id = ? AND images_json LIKE ? LIMIT 1`,
-          asset.event_id,
-          `%${asset.id}%`,
-        );
-        questionId = linkedQ?.id ?? null;
+        const qSnap = await db
+          .collection(COLLECTIONS.questions)
+          .where('eventId', '==', asset.eventId)
+          .get();
+        for (const doc of qSnap.docs) {
+          const imgs = (doc.data()?.images ?? []) as Array<{ id?: string }>;
+          if (imgs.some((img) => img.id === asset.id)) {
+            questionId = doc.id;
+            break;
+          }
+        }
       }
 
       if (!questionId) {
@@ -265,37 +297,42 @@ export function canUserViewMediaAsset(
         };
       }
 
-      // Public/Private event check
       if (!access.canView) {
         return { allowed: false, reason: 'Access denied for this private event.' };
       }
 
-      // Check if officially released in an auction round
-      const releasedRound = queryOne<{ id: string }>(
-        db,
-        `SELECT id FROM auction_rounds
-         WHERE event_id = ? AND question_id = ?
-           AND status IN ('QUESTION_REVEALED', 'FIRST_BIDDER_ANSWERING', 'SECOND_BIDDER_ANSWERING', 'AUCTION_COMPLETED', 'ROUND_COMPLETED')
-         LIMIT 1`,
-        asset.event_id,
-        questionId,
-      );
+      const roundsSnap = await db
+        .collection(COLLECTIONS.auctionRounds)
+        .where('eventId', '==', asset.eventId)
+        .get();
+      const releasedRound = roundsSnap.docs.find((doc) => {
+        const d = doc.data()!;
+        const qMatch = d.questionId === questionId;
+        const st = String(d.status ?? '');
+        const pausedFrom = String(d.pausedFromStatus ?? '');
+        return (
+          qMatch &&
+          (RELEASED_ROUND_STATUSES.has(st) ||
+            (st === 'PAUSED' && RELEASED_ROUND_STATUSES.has(pausedFrom)))
+        );
+      });
+
       if (releasedRound) {
         return { allowed: true };
       }
 
-      // Or officially drawn in an active/completed recovery session for the user's team
       if (user) {
-        const recoveryMatch = queryOne<{ id: string }>(
-          db,
-          `SELECT rs.id FROM recovery_sessions rs
-           JOIN team_members tm ON tm.team_id = rs.team_id AND tm.event_id = rs.event_id
-           WHERE rs.event_id = ? AND rs.question_id = ? AND tm.user_id = ?
-           LIMIT 1`,
-          asset.event_id,
-          questionId,
-          user.id,
+        const [recSnap, tmSnap] = await Promise.all([
+          db.collection(COLLECTIONS.recoverySessions).where('eventId', '==', asset.eventId).get(),
+          db.collection(COLLECTIONS.teamMembers).where('eventId', '==', asset.eventId).get(),
+        ]);
+        const myTeamIds = new Set(
+          tmSnap.docs.filter((d) => d.data()?.userId === user.id).map((d) => String(d.data()?.teamId ?? '')),
         );
+        const recoveryMatch = recSnap.docs.some((d) => {
+          const data = d.data()!;
+          return data.questionId === questionId && myTeamIds.has(String(data.teamId ?? ''));
+        });
         if (recoveryMatch) {
           return { allowed: true };
         }
@@ -307,22 +344,19 @@ export function canUserViewMediaAsset(
       };
     }
 
-    // Staged question image before question submission: only uploader
-    if (user && asset.owner_user_id === user.id) {
+    if (user && asset.ownerUserId === user.id) {
       return { allowed: true };
     }
     return { allowed: false, reason: 'Unauthorized access to staged question image.' };
   }
 
-  // Event & Team visuals
-  if (!asset.event_id) {
-    // Staged event/team asset before entity creation: uploader (or public team logo preview)
-    if (user && asset.owner_user_id === user.id) return { allowed: true };
+  if (!asset.eventId) {
+    if (user && asset.ownerUserId === user.id) return { allowed: true };
     if (asset.kind === 'TEAM_LOGO' || asset.kind === 'TEAM_AVATAR') return { allowed: true };
     return { allowed: false, reason: 'Event media is not yet published.' };
   }
 
-  const access = getEventAccess(db, asset.event_id, user);
+  const access = await getEventAccess(db, asset.eventId, user);
   if (!access) {
     return { allowed: false, reason: 'Event not found.' };
   }

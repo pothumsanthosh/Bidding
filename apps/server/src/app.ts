@@ -3,27 +3,27 @@ import os from 'node:os';
 import path from 'node:path';
 import express from 'express';
 import cors from 'cors';
-import type { DatabaseSync } from 'node:sqlite';
-import { attachUser } from './middleware/auth.js';
-import type { FirebaseTokenVerifier } from './auth/firebaseAdmin.js';
-import type { MediaStorageBackend } from './media/mediaStorage.js';
-import { createAuthRouter } from './routes/auth.js';
-import { createPublicRouter } from './routes/public.js';
-import { createOrganizationsRouter } from './routes/organizations.js';
-import { createDashboardRouter } from './routes/dashboard.js';
-import { createPlatformRouter } from './routes/platform.js';
-import { createEventsRouter } from './routes/events.js';
-import { createTeamsRouter } from './routes/teams.js';
-import { createQuestionsRouter } from './routes/questions.js';
-import { createAuctionRouter } from './routes/auction.js';
-import { createCreditsRouter } from './routes/credits.js';
-import { createAnalyticsRouter } from './routes/analytics.js';
-import { createMediaRouter } from './routes/media.js';
+import type { FirebaseCustomTokenCreator, FirebaseTokenVerifier } from './auth/firebaseAdmin.js';
 import type { TrustProxySetting } from './config.js';
+import { COLLECTIONS, type FirestoreDb } from './db/firestoreTypes.js';
+import type { MediaStorageBackend } from './media/mediaStorage.js';
+import { asyncHandler, attachUser } from './middleware/auth.js';
 import type { RealtimeHub } from './realtime/hub.js';
+import { createAnalyticsRouter } from './routes/analytics.js';
+import { createAuctionRouter } from './routes/auction.js';
+import { createAuthRouter } from './routes/auth.js';
+import { createCreditsRouter } from './routes/credits.js';
+import { createDashboardRouter } from './routes/dashboard.js';
+import { createEventsRouter } from './routes/events.js';
+import { createMediaRouter } from './routes/media.js';
+import { createOrganizationsRouter } from './routes/organizations.js';
+import { createPlatformRouter } from './routes/platform.js';
+import { createPublicRouter } from './routes/public.js';
+import { createQuestionsRouter } from './routes/questions.js';
+import { createTeamsRouter } from './routes/teams.js';
 
 export interface AppContext {
-  db: DatabaseSync;
+  db: FirestoreDb;
   jwtSecret: string;
   hub?: RealtimeHub;
   mediaDir?: string;
@@ -31,6 +31,7 @@ export interface AppContext {
   corsOrigins?: string[] | true;
   trustProxy?: TrustProxySetting;
   verifyFirebaseToken?: FirebaseTokenVerifier;
+  createFirebaseCustomToken?: FirebaseCustomTokenCreator;
 }
 
 export function createApp(ctx: AppContext) {
@@ -45,60 +46,72 @@ export function createApp(ctx: AppContext) {
   app.use(express.json({ limit: '2mb' }));
   app.use(attachUser(ctx.db, ctx.jwtSecret));
 
-  app.get('/api/health', (_req, res) => {
-    try {
-      ctx.db.prepare('SELECT 1 as ok').get();
-      res.json({
-        ok: true,
-        service: 'auction-hub-server',
-        db: 'ok',
-        mediaProvider: ctx.mediaStorage?.provider ?? 'local',
-        timestamp: new Date().toISOString(),
-      });
-    } catch {
-      res.status(503).json({
-        ok: false,
-        service: 'auction-hub-server',
-        db: 'unavailable',
-        timestamp: new Date().toISOString(),
-      });
-    }
-  });
+  app.get(
+    '/api/health',
+    asyncHandler(async (_req, res) => {
+      try {
+        await ctx.db.collection(COLLECTIONS.platformSettings).doc('default').get();
+        res.json({
+          ok: true,
+          service: 'auction-hub-server',
+          db: 'firestore',
+          mediaProvider: ctx.mediaStorage?.provider ?? 'local',
+          timestamp: new Date().toISOString(),
+        });
+      } catch {
+        res.status(503).json({
+          ok: false,
+          service: 'auction-hub-server',
+          db: 'unavailable',
+          timestamp: new Date().toISOString(),
+        });
+      }
+    }),
+  );
 
-  app.get('/api/platform/settings', (_req, res) => {
-    const row = ctx.db
-      .prepare(
-        `SELECT id, platform_name as platformName, tagline, logo_url as logoUrl, primary_accent as primaryAccent, allow_public_signup as allowPublicSignup, updated_at as updatedAt FROM platform_settings WHERE id = 'default'`,
-      )
-      .get() as Record<string, unknown> | undefined;
+  app.get(
+    '/api/platform/settings',
+    asyncHandler(async (_req, res) => {
+      const snap = await ctx.db.collection(COLLECTIONS.platformSettings).doc('default').get();
+      const row = snap.exists ? snap.data() : undefined;
 
-    if (!row) {
+      if (!row) {
+        res.json({
+          id: 'default',
+          platformName: 'AUCTION HUB',
+          tagline: 'CREATE. COMPETE. CONQUER.',
+          logoUrl: null,
+          primaryAccent: '#43D9C5',
+          allowPublicSignup: true,
+          updatedAt: new Date().toISOString(),
+        });
+        return;
+      }
+
       res.json({
         id: 'default',
-        platformName: 'AUCTION HUB',
-        tagline: 'CREATE. COMPETE. CONQUER.',
-        logoUrl: null,
-        primaryAccent: '#43D9C5',
-        allowPublicSignup: true,
-        updatedAt: new Date().toISOString(),
+        platformName: String(row.platformName ?? 'AUCTION HUB'),
+        tagline: String(row.tagline ?? 'CREATE. COMPETE. CONQUER.'),
+        logoUrl: (row.logoUrl ?? null) as string | null,
+        primaryAccent: String(row.primaryAccent ?? '#43D9C5'),
+        allowPublicSignup:
+          row.allowPublicSignup !== undefined ? Boolean(row.allowPublicSignup) : true,
+        updatedAt: String(row.updatedAt ?? new Date().toISOString()),
       });
-      return;
-    }
+    }),
+  );
 
-    res.json({
-      ...row,
-      allowPublicSignup: Boolean(row.allowPublicSignup),
-    });
-  });
-
-  app.use('/api/auth', createAuthRouter(ctx.db, ctx.jwtSecret, ctx.verifyFirebaseToken));
+  app.use(
+    '/api/auth',
+    createAuthRouter(ctx.db, ctx.jwtSecret, ctx.verifyFirebaseToken, ctx.createFirebaseCustomToken),
+  );
   app.use('/api/public', createPublicRouter(ctx.db));
   app.use('/api/organizations', createOrganizationsRouter(ctx.db));
   app.use('/api/dashboard', createDashboardRouter(ctx.db));
   app.use('/api/platform', createPlatformRouter(ctx.db));
-  app.use('/api/events', createEventsRouter(ctx.db, mediaDir));
+  app.use('/api/events', createEventsRouter(ctx.db, mediaDir, ctx.hub));
   app.use('/api/media', createMediaRouter(ctx.db, mediaDir, ctx.mediaStorage));
-  app.use('/api/events/:eventId/teams', createTeamsRouter(ctx.db));
+  app.use('/api/events/:eventId/teams', createTeamsRouter(ctx.db, ctx.hub));
   app.use('/api/events/:eventId/questions', createQuestionsRouter(ctx.db, mediaDir));
   app.use('/api/events/:eventId/live', createAuctionRouter(ctx.db, ctx.hub));
   app.use('/api/events/:eventId/credits', createCreditsRouter(ctx.db, ctx.hub));

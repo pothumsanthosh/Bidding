@@ -2,8 +2,29 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { DatabaseSync } from 'node:sqlite';
 import { loadOptionalEnvFile } from '../config.js';
+import type { MediaAssetKind } from '@auction-hub/shared';
 import { createDatabase, runInTransaction } from '../db/schema.js';
-import { readMediaFile, type DbMediaAssetRow } from '../media/mediaService.js';
+import { readMediaFile } from '../media/mediaService.js';
+
+interface SqliteMediaAssetRow {
+  id: string;
+  owner_user_id: string;
+  event_id: string | null;
+  question_id: string | null;
+  team_id: string | null;
+  kind: MediaAssetKind;
+  mime_type: string;
+  original_name: string;
+  size_bytes: number;
+  width: number;
+  height: number;
+  focal_x: number;
+  focal_y: number;
+  storage_key: string;
+  storage_provider?: string;
+  storage_path?: string | null;
+  created_at: string;
+}
 import {
   createCloudinaryMediaStorage,
   createFirebaseMediaStorage,
@@ -38,7 +59,7 @@ export async function migrateLocalMediaToCloudStorage(
       `SELECT * FROM media_assets
        WHERE storage_provider = 'local' OR storage_provider != ? OR storage_path IS NULL`,
     )
-    .all(targetStorage.provider) as unknown as DbMediaAssetRow[];
+    .all(targetStorage.provider) as unknown as SqliteMediaAssetRow[];
 
   const report: MediaMigrationReport = {
     targetProvider: targetStorage.provider,

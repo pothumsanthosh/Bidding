@@ -1,14 +1,14 @@
 import crypto from 'node:crypto';
 import express, { Router } from 'express';
-import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
-import { queryOne, runInTransaction } from '../db/schema.js';
-import { requireAuth, type AuthenticatedRequest } from '../middleware/auth.js';
+import { COLLECTIONS, type FirestoreDb } from '../db/firestoreTypes.js';
+import { asyncHandler, requireAuth, type AuthenticatedRequest } from '../middleware/auth.js';
 import { getEventAccess } from '../middleware/eventAccess.js';
 import {
   canUserViewMediaAsset,
+  mapMediaAssetDoc,
   validateAndInspectImage,
-  type DbMediaAssetRow,
+  type MediaAssetDoc,
 } from '../media/mediaService.js';
 import {
   createLocalMediaStorage,
@@ -43,7 +43,7 @@ const patchMediaSchema = z.object({
 });
 
 export function createMediaRouter(
-  db: DatabaseSync,
+  db: FirestoreDb,
   mediaDir: string,
   mediaStorage: MediaStorageBackend = createLocalMediaStorage(mediaDir),
 ) {
@@ -53,7 +53,7 @@ export function createMediaRouter(
     '/upload',
     requireAuth,
     express.raw({ type: () => true, limit: '6mb' }),
-    async (req: AuthenticatedRequest, res) => {
+    asyncHandler(async (req: AuthenticatedRequest, res) => {
       const parsedQuery = uploadQuerySchema.safeParse(req.query);
       if (!parsedQuery.success) {
         res.status(400).json({
@@ -65,10 +65,11 @@ export function createMediaRouter(
       const { kind, eventId, questionId, teamId, fileName, focalX, focalY } = parsedQuery.data;
       const user = req.user!;
 
-      // Strict portal & ownership RBAC
       if (kind === 'PLATFORM_LOGO') {
         if (user.platformRole !== 'CREATOR') {
-          res.status(403).json({ error: 'Only the Creator (Platform Owner) can upload platform branding images.' });
+          res.status(403).json({
+            error: 'Only the Creator (Platform Owner) can upload platform branding images.',
+          });
           return;
         }
       } else if (
@@ -83,7 +84,7 @@ export function createMediaRouter(
           return;
         }
         if (eventId) {
-          const access = getEventAccess(db, eventId, user);
+          const access = await getEventAccess(db, eventId, user);
           if (!access) {
             res.status(404).json({ error: 'Event not found.' });
             return;
@@ -99,21 +100,19 @@ export function createMediaRouter(
           return;
         }
         if (teamId && eventId) {
-          const team = queryOne<{ id: string; captain_user_id: string }>(
-            db,
-            `SELECT id, captain_user_id FROM teams WHERE id = ? AND event_id = ?`,
-            teamId,
-            eventId,
-          );
-          if (!team) {
+          const teamSnap = await db.collection(COLLECTIONS.teams).doc(teamId).get();
+          const teamData = teamSnap.data();
+          if (!teamSnap.exists || !teamData || teamData.eventId !== eventId) {
             res.status(404).json({ error: 'Team not found.' });
             return;
           }
-          const access = getEventAccess(db, eventId, user);
+          const access = await getEventAccess(db, eventId, user);
           const isOrganizerOwner = Boolean(user.platformRole === 'ORGANIZER' && access?.isOwner);
-          const isTeamLead = team.captain_user_id === user.id;
+          const isTeamLead = (teamData.captainUserId ?? teamData.captain_user_id) === user.id;
           if (!isOrganizerOwner && !isTeamLead) {
-            res.status(403).json({ error: 'Only the team lead or event organizer can update team images.' });
+            res.status(403).json({
+              error: 'Only the team lead or event organizer can update team images.',
+            });
             return;
           }
         }
@@ -161,31 +160,31 @@ export function createMediaRouter(
         return;
       }
 
+      const assetDoc: MediaAssetDoc = {
+        id,
+        ownerUserId: user.id,
+        eventId: eventId ?? null,
+        questionId: questionId ?? null,
+        teamId: teamId ?? null,
+        kind,
+        mimeType: inspected.mimeType,
+        originalName: safeName,
+        sizeBytes: inspected.sizeBytes,
+        width: inspected.width,
+        height: inspected.height,
+        focalX,
+        focalY,
+        storageKey,
+        storageProvider: mediaStorage.provider,
+        storagePath,
+        createdAt: now,
+      };
+
       try {
-        db.prepare(
-          `INSERT INTO media_assets (
-            id, owner_user_id, event_id, question_id, team_id, kind,
-            mime_type, original_name, size_bytes, width, height, focal_x, focal_y, storage_key, storage_provider, storage_path, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        ).run(
-          id,
-          user.id,
-          eventId ?? null,
-          questionId ?? null,
-          teamId ?? null,
-          kind,
-          inspected.mimeType,
-          safeName,
-          inspected.sizeBytes,
-          inspected.width,
-          inspected.height,
-          focalX,
-          focalY,
-          storageKey,
-          mediaStorage.provider,
-          storagePath,
-          now,
-        );
+        await db
+          .collection(COLLECTIONS.mediaAssets)
+          .doc(id)
+          .set(assetDoc as unknown as Record<string, unknown>);
       } catch {
         await mediaStorage.delete(storagePath, storageKey).catch(() => {});
         res.status(500).json({ error: 'Failed to record uploaded media metadata.' });
@@ -211,167 +210,208 @@ export function createMediaRouter(
           createdAt: now,
         },
       });
-    },
+    }),
   );
 
-  router.get('/:mediaId', async (req: AuthenticatedRequest, res) => {
-    const mediaId = String(req.params.mediaId);
-    const asset = queryOne<DbMediaAssetRow>(
-      db,
-      `SELECT * FROM media_assets WHERE id = ?`,
-      mediaId,
-    );
-    if (!asset) {
-      res.status(404).json({ error: 'Media asset not found.' });
-      return;
-    }
+  router.get(
+    '/:mediaId',
+    asyncHandler(async (req: AuthenticatedRequest, res) => {
+      const mediaId = String(req.params.mediaId);
+      const snap = await db.collection(COLLECTIONS.mediaAssets).doc(mediaId).get();
+      if (!snap.exists || !snap.data()) {
+        res.status(404).json({ error: 'Media asset not found.' });
+        return;
+      }
 
-    const accessCheck = canUserViewMediaAsset(db, asset, req.user);
-    if (!accessCheck.allowed) {
-      res.status(403).json({ error: accessCheck.reason ?? 'Access denied to this image.' });
-      return;
-    }
+      const asset = mapMediaAssetDoc(snap.data()!, snap.id);
+      const accessCheck = await canUserViewMediaAsset(db, asset, req.user);
+      if (!accessCheck.allowed) {
+        res.status(403).json({ error: accessCheck.reason ?? 'Access denied to this image.' });
+        return;
+      }
 
-    const targetPath =
-      (asset.storage_provider === 'cloudinary' || asset.storage_provider === 'firebase') &&
-      asset.storage_path
-        ? asset.storage_path
-        : asset.storage_key;
-    const bytes = await mediaStorage.read(targetPath, asset.storage_key);
-    if (!bytes) {
-      res.status(404).json({ error: 'Stored image binary is missing.' });
-      return;
-    }
+      const targetPath =
+        (asset.storageProvider === 'cloudinary' || asset.storageProvider === 'firebase') &&
+        asset.storagePath
+          ? asset.storagePath
+          : asset.storageKey;
+      let bytes = await mediaStorage.read(targetPath, asset.storageKey);
+      if (!bytes && asset.inlineSvg) {
+        bytes = Buffer.from(asset.inlineSvg, 'utf8');
+      }
+      if (!bytes) {
+        res.status(404).json({ error: 'Stored image binary is missing.' });
+        return;
+      }
 
-    res.setHeader('Content-Type', asset.mime_type);
-    res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader(
-      'Cache-Control',
-      asset.kind === 'QUESTION_IMAGE' ? 'private, no-store' : 'private, max-age=300',
-    );
-    res.send(bytes);
-  });
+      res.setHeader('Content-Type', asset.mimeType);
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader(
+        'Cache-Control',
+        asset.kind === 'QUESTION_IMAGE' ? 'private, no-store' : 'private, max-age=300',
+      );
+      res.send(bytes);
+    }),
+  );
 
-  router.patch('/:mediaId', requireAuth, (req: AuthenticatedRequest, res) => {
-    const mediaId = String(req.params.mediaId);
-    const asset = queryOne<DbMediaAssetRow>(
-      db,
-      `SELECT * FROM media_assets WHERE id = ?`,
-      mediaId,
-    );
-    if (!asset) {
-      res.status(404).json({ error: 'Media asset not found.' });
-      return;
-    }
-    if (asset.owner_user_id !== req.user!.id) {
-      res.status(403).json({ error: 'You do not own this image asset.' });
-      return;
-    }
+  router.patch(
+    '/:mediaId',
+    requireAuth,
+    asyncHandler(async (req: AuthenticatedRequest, res) => {
+      const mediaId = String(req.params.mediaId);
+      const docRef = db.collection(COLLECTIONS.mediaAssets).doc(mediaId);
+      const snap = await docRef.get();
+      if (!snap.exists || !snap.data()) {
+        res.status(404).json({ error: 'Media asset not found.' });
+        return;
+      }
+      const asset = mapMediaAssetDoc(snap.data()!, snap.id);
+      if (asset.ownerUserId !== req.user!.id) {
+        res.status(403).json({ error: 'You do not own this image asset.' });
+        return;
+      }
 
-    const parsed = patchMediaSchema.safeParse(req.body);
-    if (!parsed.success) {
-      res.status(400).json({ error: 'Invalid focal point coordinates.' });
-      return;
-    }
+      const parsed = patchMediaSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Invalid focal point coordinates.' });
+        return;
+      }
 
-    db.prepare(`UPDATE media_assets SET focal_x = ?, focal_y = ? WHERE id = ?`).run(
-      parsed.data.focalX,
-      parsed.data.focalY,
-      mediaId,
-    );
-
-    res.json({ ok: true, id: mediaId, focalX: parsed.data.focalX, focalY: parsed.data.focalY });
-  });
-
-  router.delete('/:mediaId', requireAuth, async (req: AuthenticatedRequest, res) => {
-    const mediaId = String(req.params.mediaId);
-    const asset = queryOne<DbMediaAssetRow>(
-      db,
-      `SELECT * FROM media_assets WHERE id = ?`,
-      mediaId,
-    );
-    if (!asset) {
-      res.status(404).json({ error: 'Media asset not found.' });
-      return;
-    }
-
-    // Ownership / Organizer event ownership check
-    let authorized = asset.owner_user_id === req.user!.id;
-    if (!authorized && asset.event_id && req.user!.platformRole === 'ORGANIZER') {
-      const access = getEventAccess(db, asset.event_id, req.user);
-      authorized = Boolean(access?.isOwner);
-    }
-    if (!authorized) {
-      res.status(403).json({ error: 'Unauthorized to delete this image.' });
-      return;
-    }
-
-    const targetStoragePath =
-      (asset.storage_provider === 'cloudinary' || asset.storage_provider === 'firebase') &&
-      asset.storage_path
-        ? asset.storage_path
-        : asset.storage_key;
-
-    try {
-      await mediaStorage.delete(targetStoragePath, asset.storage_key);
-    } catch (err) {
-      console.error('[AUCTION HUB][media/delete] Storage delete failed', {
-        provider: mediaStorage.provider,
-        mediaId,
-        reason: err instanceof Error ? err.message : 'unknown',
+      await docRef.update({
+        focalX: parsed.data.focalX,
+        focalY: parsed.data.focalY,
       });
-      res.status(500).json({ error: 'Failed to delete image binary from storage.' });
-      return;
-    }
 
-    const targetUrl = `/api/media/${mediaId}`;
+      res.json({ ok: true, id: mediaId, focalX: parsed.data.focalX, focalY: parsed.data.focalY });
+    }),
+  );
 
-    // Atomically detach references and remove asset record after storage deletion succeeds
-    runInTransaction(db, () => {
-      db.prepare(`UPDATE platform_settings SET logo_url = NULL WHERE logo_url = ?`).run(targetUrl);
-      db.prepare(`UPDATE users SET avatar_url = NULL WHERE avatar_url = ?`).run(targetUrl);
-      db.prepare(`UPDATE events SET banner_url = NULL WHERE banner_url = ?`).run(targetUrl);
-      db.prepare(`UPDATE events SET cover_url = NULL WHERE cover_url = ?`).run(targetUrl);
-      db.prepare(`UPDATE events SET poster_url = NULL WHERE poster_url = ?`).run(targetUrl);
-      db.prepare(`UPDATE events SET logo_url = NULL WHERE logo_url = ?`).run(targetUrl);
-      db.prepare(`UPDATE teams SET logo_url = NULL WHERE logo_url = ?`).run(targetUrl);
-      db.prepare(`UPDATE teams SET avatar_url = NULL WHERE avatar_url = ?`).run(targetUrl);
+  router.delete(
+    '/:mediaId',
+    requireAuth,
+    asyncHandler(async (req: AuthenticatedRequest, res) => {
+      const mediaId = String(req.params.mediaId);
+      const docRef = db.collection(COLLECTIONS.mediaAssets).doc(mediaId);
+      const snap = await docRef.get();
+      if (!snap.exists || !snap.data()) {
+        res.status(404).json({ error: 'Media asset not found.' });
+        return;
+      }
+      const asset = mapMediaAssetDoc(snap.data()!, snap.id);
 
-      if (asset.event_id) {
-        const evRow = queryOne<{ id: string; gallery_json: string }>(
-          db,
-          `SELECT id, gallery_json FROM events WHERE id = ?`,
-          asset.event_id,
-        );
-        if (evRow?.gallery_json) {
-          const filtered = (JSON.parse(evRow.gallery_json) as Array<{ id: string }>).filter(
-            (g) => g.id !== mediaId,
-          );
-          db.prepare(`UPDATE events SET gallery_json = ? WHERE id = ?`).run(
-            JSON.stringify(filtered),
-            evRow.id,
-          );
-        }
+      let authorized = asset.ownerUserId === req.user!.id;
+      if (!authorized && asset.eventId && req.user!.platformRole === 'ORGANIZER') {
+        const access = await getEventAccess(db, asset.eventId, req.user);
+        authorized = Boolean(access?.isOwner);
+      }
+      if (!authorized) {
+        res.status(403).json({ error: 'Unauthorized to delete this image.' });
+        return;
+      }
 
-        const qRows = db
-          .prepare(`SELECT id, images_json FROM questions WHERE event_id = ? AND images_json LIKE ?`)
-          .all(asset.event_id, `%${mediaId}%`) as Array<{ id: string; images_json: string }>;
-        for (const qr of qRows) {
-          const filteredImgs = (JSON.parse(qr.images_json) as Array<{ id: string }>).filter(
-            (img) => img.id !== mediaId,
-          );
-          db.prepare(`UPDATE questions SET images_json = ? WHERE id = ?`).run(
-            JSON.stringify(filteredImgs),
-            qr.id,
-          );
+      const targetStoragePath =
+        (asset.storageProvider === 'cloudinary' || asset.storageProvider === 'firebase') &&
+        asset.storagePath
+          ? asset.storagePath
+          : asset.storageKey;
+
+      if (asset.storageProvider !== 'inline_svg') {
+        try {
+          await mediaStorage.delete(targetStoragePath, asset.storageKey);
+        } catch (err) {
+          console.error('[AUCTION HUB][media/delete] Storage delete failed', {
+            provider: mediaStorage.provider,
+            mediaId,
+            reason: err instanceof Error ? err.message : 'unknown',
+          });
+          res.status(500).json({ error: 'Failed to delete image binary from storage.' });
+          return;
         }
       }
 
-      db.prepare(`DELETE FROM media_assets WHERE id = ?`).run(mediaId);
-    });
+      const targetUrl = `/api/media/${mediaId}`;
 
-    res.json({ ok: true, deletedId: mediaId });
-  });
+      await db.runTransaction(async (tx) => {
+        const psRef = db.collection(COLLECTIONS.platformSettings).doc('default');
+        const psSnap = await tx.get(psRef);
+
+        const usersSnap = await tx.get(
+          db.collection(COLLECTIONS.users).where('avatarUrl', '==', targetUrl),
+        );
+
+        let evSnap = null;
+        let questionsSnap = null;
+        let teamsSnap = null;
+        if (asset.eventId) {
+          const evRef = db.collection(COLLECTIONS.events).doc(asset.eventId);
+          evSnap = await tx.get(evRef);
+          questionsSnap = await tx.get(
+            db.collection(COLLECTIONS.questions).where('eventId', '==', asset.eventId),
+          );
+          teamsSnap = await tx.get(
+            db.collection(COLLECTIONS.teams).where('eventId', '==', asset.eventId),
+          );
+        } else if (asset.teamId) {
+          const tRef = db.collection(COLLECTIONS.teams).doc(asset.teamId);
+          const singleTeamSnap = await tx.get(tRef);
+          teamsSnap = { docs: singleTeamSnap.exists ? [singleTeamSnap] : [] };
+        }
+
+        if (psSnap.exists && psSnap.data()?.logoUrl === targetUrl) {
+          tx.update(psRef, { logoUrl: null });
+        }
+        for (const uDoc of usersSnap.docs) {
+          tx.update(uDoc.ref, { avatarUrl: null });
+        }
+        if (evSnap?.exists && evSnap.data()) {
+          const ev = evSnap.data()!;
+          const evPatch: Record<string, unknown> = {};
+          if (ev.bannerUrl === targetUrl) evPatch.bannerUrl = null;
+          if (ev.coverUrl === targetUrl) evPatch.coverUrl = null;
+          if (ev.posterUrl === targetUrl) evPatch.posterUrl = null;
+          if (ev.logoUrl === targetUrl) evPatch.logoUrl = null;
+          if (Array.isArray(ev.galleryImages)) {
+            const filtered = (ev.galleryImages as Array<{ id?: string }>).filter(
+              (g) => g.id !== mediaId,
+            );
+            if (filtered.length !== ev.galleryImages.length) {
+              evPatch.galleryImages = filtered;
+            }
+          }
+          if (Object.keys(evPatch).length > 0) {
+            tx.update(evSnap.ref, evPatch);
+          }
+        }
+        if (teamsSnap) {
+          for (const tDoc of teamsSnap.docs) {
+            const td = tDoc.data();
+            if (!td) continue;
+            const tPatch: Record<string, unknown> = {};
+            if (td.logoUrl === targetUrl) tPatch.logoUrl = null;
+            if (td.avatarUrl === targetUrl) tPatch.avatarUrl = null;
+            if (Object.keys(tPatch).length > 0) {
+              tx.update(tDoc.ref, tPatch);
+            }
+          }
+        }
+        if (questionsSnap) {
+          for (const qDoc of questionsSnap.docs) {
+            const qd = qDoc.data();
+            if (!qd || !Array.isArray(qd.images)) continue;
+            const filteredImgs = (qd.images as Array<{ id?: string }>).filter(
+              (img) => img.id !== mediaId,
+            );
+            if (filteredImgs.length !== qd.images.length) {
+              tx.update(qDoc.ref, { images: filteredImgs });
+            }
+          }
+        }
+        tx.delete(docRef);
+      });
+
+      res.json({ ok: true, deletedId: mediaId });
+    }),
+  );
 
   return router;
 }

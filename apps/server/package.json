@@ -11,7 +11,9 @@
     "init:creator": "tsx src/scripts/initCreator.ts",
     "init:creator:prod": "node dist/scripts/initCreator.js",
     "migrate:media": "tsx src/scripts/migrateMediaToStorage.ts",
-    "migrate:media:prod": "node dist/scripts/migrateMediaToStorage.js"
+    "migrate:media:prod": "node dist/scripts/migrateMediaToStorage.js",
+    "migrate:firestore": "tsx src/scripts/migrateSqliteToFirestore.ts",
+    "migrate:firestore:prod": "node dist/scripts/migrateSqliteToFirestore.js"
   },
   "dependencies": {
     "@auction-hub/shared": "*",

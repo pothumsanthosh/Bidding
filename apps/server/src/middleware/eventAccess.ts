@@ -1,91 +1,64 @@
-import type { DatabaseSync } from 'node:sqlite';
 import {
   DEFAULT_EVENT_ADMIN_PERMISSIONS,
   canViewEvent,
   hasEventPermission,
   type EventAdminPermissions,
   type EventConfig,
+  type EventPermission,
   type EventRecord,
   type EventRole,
   type User,
 } from '@auction-hub/shared';
-import type { EventPermission } from '@auction-hub/shared';
-import { queryOne } from '../db/schema.js';
+import { COLLECTIONS, type FirestoreDb } from '../db/firestoreTypes.js';
 
-interface DbEventRow {
-  id: string;
-  organization_id: string;
-  organization_name?: string;
-  owner_user_id: string;
-  template_id: string;
-  name: string;
-  subtitle: string | null;
-  tagline: string | null;
-  description: string;
-  category: string;
-  mode: EventRecord['mode'];
-  venue: string | null;
-  starts_at: string;
-  ends_at: string | null;
-  registration_deadline: string | null;
-  status: EventRecord['status'];
-  visibility: EventRecord['visibility'];
-  invite_code: string;
-  theme_color: string;
-  logo_url: string | null;
-  banner_url: string | null;
-  offline_mode_active: number;
-  active_stage_round?: number;
-  cover_url?: string | null;
-  poster_url?: string | null;
-  gallery_json?: string | null;
-  config_json: string;
-  created_at: string;
-  updated_at: string;
-}
+export function mapEventDoc(doc: Record<string, unknown>, orgNameFallback?: string): EventRecord {
+  const rawGallery = doc.galleryImages ?? doc.gallery_json;
+  const galleryImages = Array.isArray(rawGallery)
+    ? rawGallery
+    : typeof rawGallery === 'string' && rawGallery
+      ? JSON.parse(rawGallery)
+      : [];
 
-interface DbEventMemberRow {
-  id: string;
-  event_id: string;
-  user_id: string;
-  role: EventRole;
-  permissions_json: string;
-  joined_at: string;
-}
+  const rawConfig = doc.config ?? doc.config_json;
+  const config = (
+    typeof rawConfig === 'string' ? JSON.parse(rawConfig) : rawConfig
+  ) as EventConfig;
 
-export function mapEventRow(row: DbEventRow): EventRecord {
   return {
-    id: row.id,
-    organizationId: row.organization_id,
-    organizationName: row.organization_name,
-    ownerUserId: row.owner_user_id,
-    templateId: row.template_id,
-    name: row.name,
-    subtitle: row.subtitle,
-    tagline: row.tagline,
-    description: row.description,
-    category: row.category,
-    mode: row.mode,
-    venue: row.venue,
-    startsAt: row.starts_at,
-    endsAt: row.ends_at,
-    registrationDeadline: row.registration_deadline,
-    status: row.status,
-    visibility: row.visibility,
-    inviteCode: row.invite_code,
-    themeColor: row.theme_color,
-    logoUrl: row.logo_url,
-    bannerUrl: row.banner_url,
-    coverUrl: row.cover_url ?? null,
-    posterUrl: row.poster_url ?? null,
-    galleryImages: row.gallery_json ? JSON.parse(row.gallery_json) : [],
-    activeStageRound: row.active_stage_round ?? 1,
-    offlineModeActive: Boolean(row.offline_mode_active),
-    config: JSON.parse(row.config_json) as EventConfig,
-    createdAt: row.created_at,
-    updatedAt: row.updated_at,
+    id: String(doc.id ?? ''),
+    organizationId: String(doc.organizationId ?? doc.organization_id ?? ''),
+    organizationName:
+      (doc.organizationName ?? doc.organization_name ?? orgNameFallback) as string | undefined,
+    ownerUserId: String(doc.ownerUserId ?? doc.owner_user_id ?? ''),
+    templateId: String(doc.templateId ?? doc.template_id ?? ''),
+    name: String(doc.name ?? ''),
+    subtitle: (doc.subtitle ?? null) as string | null,
+    tagline: (doc.tagline ?? null) as string | null,
+    description: String(doc.description ?? ''),
+    category: String(doc.category ?? ''),
+    mode: (doc.mode ?? 'HYBRID') as EventRecord['mode'],
+    venue: (doc.venue ?? null) as string | null,
+    startsAt: String(doc.startsAt ?? doc.starts_at ?? ''),
+    endsAt: (doc.endsAt ?? doc.ends_at ?? null) as string | null,
+    registrationDeadline: (doc.registrationDeadline ?? doc.registration_deadline ?? null) as string | null,
+    status: (doc.status ?? 'DRAFT') as EventRecord['status'],
+    visibility: (doc.visibility ?? 'PUBLIC') as EventRecord['visibility'],
+    inviteCode: String(doc.inviteCode ?? doc.invite_code ?? ''),
+    themeColor: String(doc.themeColor ?? doc.theme_color ?? '#43D9C5'),
+    logoUrl: (doc.logoUrl ?? doc.logo_url ?? null) as string | null,
+    bannerUrl: (doc.bannerUrl ?? doc.banner_url ?? null) as string | null,
+    coverUrl: (doc.coverUrl ?? doc.cover_url ?? null) as string | null,
+    posterUrl: (doc.posterUrl ?? doc.poster_url ?? null) as string | null,
+    galleryImages,
+    activeStageRound: Number(doc.activeStageRound ?? doc.active_stage_round ?? 1),
+    offlineModeActive: Boolean(doc.offlineModeActive ?? doc.offline_mode_active ?? false),
+    config,
+    createdAt: String(doc.createdAt ?? doc.created_at ?? ''),
+    updatedAt: String(doc.updatedAt ?? doc.updated_at ?? ''),
   };
 }
+
+export const mapEventRow = mapEventDoc;
 
 export interface EventAccessContext {
   event: EventRecord;
@@ -96,39 +69,56 @@ export interface EventAccessContext {
   hasPermission: (perm: EventPermission) => boolean;
 }
 
-export function getEventAccess(
-  db: DatabaseSync,
+export async function getEventAccess(
+  db: FirestoreDb,
   eventId: string,
   user: User | undefined,
-): EventAccessContext | null {
-  const row = queryOne<DbEventRow>(
-    db,
-    `SELECT e.*, o.name as organization_name
-     FROM events e
-     JOIN organizations o ON o.id = e.organization_id
-     WHERE e.id = ?`,
-    eventId,
-  );
-  if (!row) return null;
+): Promise<EventAccessContext | null> {
+  const eventSnap = await db.collection(COLLECTIONS.events).doc(eventId).get();
+  if (!eventSnap.exists || !eventSnap.data()) return null;
 
-  const event = mapEventRow(row);
+  const eventData = eventSnap.data()!;
+  let orgName = eventData.organizationName as string | undefined;
+  if (!orgName && typeof eventData.organizationId === 'string' && eventData.organizationId) {
+    const orgSnap = await db.collection(COLLECTIONS.organizations).doc(eventData.organizationId).get();
+    orgName = orgSnap.data()?.name as string | undefined;
+  }
+
+  const event = mapEventDoc(eventData, orgName);
   const isOwner = Boolean(
     user && user.platformRole === 'ORGANIZER' && event.ownerUserId === user.id,
   );
 
-  let member: DbEventMemberRow | undefined;
+  let memberDoc: Record<string, unknown> | undefined;
   if (user && user.platformRole !== 'CREATOR') {
-    member = queryOne<DbEventMemberRow>(
-      db,
-      `SELECT * FROM event_members WHERE event_id = ? AND user_id = ?`,
-      eventId,
-      user.id,
-    );
+    const memberSnap = await db
+      .collection(COLLECTIONS.eventMembers)
+      .doc(`${eventId}_${user.id}`)
+      .get();
+    if (memberSnap.exists) {
+      memberDoc = memberSnap.data();
+    } else {
+      const qSnap = await db
+        .collection(COLLECTIONS.eventMembers)
+        .where('eventId', '==', eventId)
+        .where('userId', '==', user.id)
+        .limit(1)
+        .get();
+      if (!qSnap.empty) {
+        memberDoc = qSnap.docs[0]?.data();
+      }
+    }
   }
 
-  const effectiveRole: EventRole | null = isOwner ? 'EVENT_ORGANIZER' : (member?.role ?? null);
-  const parsedPerms = member?.permissions_json
-    ? ({ ...DEFAULT_EVENT_ADMIN_PERMISSIONS, ...JSON.parse(member.permissions_json) } as EventAdminPermissions)
+  const effectiveRole: EventRole | null = isOwner
+    ? 'EVENT_ORGANIZER'
+    : ((memberDoc?.role as EventRole | undefined) ?? null);
+  const rawPerms = memberDoc?.permissions ?? memberDoc?.permissions_json;
+  const parsedPerms = rawPerms
+    ? ({
+        ...DEFAULT_EVENT_ADMIN_PERMISSIONS,
+        ...(typeof rawPerms === 'string' ? JSON.parse(rawPerms) : rawPerms),
+      } as EventAdminPermissions)
     : DEFAULT_EVENT_ADMIN_PERMISSIONS;
 
   const canView = canViewEvent(event.visibility, user?.platformRole, effectiveRole, isOwner);

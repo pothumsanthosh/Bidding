@@ -1,13 +1,13 @@
 import http from 'node:http';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import type { DatabaseSync } from 'node:sqlite';
 import { ELECTRONIC_AUCTION_CONFIG, IETE_RECOVERY_TOPICS } from '@auction-hub/shared';
-import { createDatabase } from '../db/schema.js';
+import { COLLECTIONS } from '../db/firestoreTypes.js';
+import { createMemoryFirestore, type MemoryFirestore } from '../db/memoryFirestore.js';
 import { seedInitialData } from '../db/seed.js';
 import { createApp } from '../app.js';
 
 describe('Bug Fixes 1–5 & 7 — Server Regression Suite', () => {
-  let db: DatabaseSync;
+  let db: MemoryFirestore;
   let server: http.Server;
   let baseUrl: string;
   let orgToken: string;
@@ -20,8 +20,8 @@ describe('Bug Fixes 1–5 & 7 — Server Regression Suite', () => {
   let gammaId: string;
 
   beforeAll(async () => {
-    db = createDatabase(':memory:');
-    seedInitialData(db);
+    db = createMemoryFirestore();
+    await seedInitialData(db);
     const app = createApp({ db, jwtSecret: 'test-secret-bugfix' });
     server = http.createServer(app);
     await new Promise<void>((resolve) => {
@@ -116,10 +116,10 @@ describe('Bug Fixes 1–5 & 7 — Server Regression Suite', () => {
 
     // Set exact remaining deadline = +12s from now to verify preservation across pause/resume
     const twelveSecAhead = new Date(Date.now() + 12_000).toISOString();
-    db.prepare(`UPDATE auction_rounds SET attempt_deadline_at = ? WHERE id = ?`).run(
-      twelveSecAhead,
-      round.id,
-    );
+    await db
+      .collection(COLLECTIONS.auctionRounds)
+      .doc(round.id)
+      .update({ attemptDeadlineAt: twelveSecAhead });
 
     const pauseRes = await fetch(`${baseUrl}/api/events/${eventId}/live/rounds/${round.id}/pause`, {
       method: 'POST',
@@ -158,10 +158,10 @@ describe('Bug Fixes 1–5 & 7 — Server Regression Suite', () => {
 
     // 3, 4, 5, 6. Expire 1st bidder's deadline on server -> late answer rejected (400) AND auto-moves to 2nd bidder!
     const pastIso = new Date(Date.now() - 2_000).toISOString();
-    db.prepare(`UPDATE auction_rounds SET attempt_deadline_at = ? WHERE id = ?`).run(
-      pastIso,
-      round.id,
-    );
+    await db
+      .collection(COLLECTIONS.auctionRounds)
+      .doc(round.id)
+      .update({ attemptDeadlineAt: pastIso });
 
     const lateAlpha = await fetch(
       `${baseUrl}/api/events/${eventId}/live/rounds/${round.id}/answer`,
@@ -186,10 +186,10 @@ describe('Bug Fixes 1–5 & 7 — Server Regression Suite', () => {
     expect(state1.teams.find((t) => t.id === alphaId)?.balance).toBe(4500);
 
     // Expire 2nd bidder's deadline -> automatic timeout completes auction (NO 3rd opportunity for Gamma!)
-    db.prepare(`UPDATE auction_rounds SET attempt_deadline_at = ? WHERE id = ?`).run(
-      pastIso,
-      round.id,
-    );
+    await db
+      .collection(COLLECTIONS.auctionRounds)
+      .doc(round.id)
+      .update({ attemptDeadlineAt: pastIso });
 
     const stateAfterSecondTimeout = await fetch(`${baseUrl}/api/events/${eventId}/live/state`, {
       headers: { Authorization: `Bearer ${orgToken}` },
@@ -294,10 +294,10 @@ describe('Bug Fixes 1–5 & 7 — Server Regression Suite', () => {
       body: JSON.stringify({ teamId: betaId }),
     });
     expect(betaSpin.status).toBe(200);
-    db.prepare(`UPDATE recovery_sessions SET deadline_at = ? WHERE team_id = ?`).run(
-      new Date(Date.now() - 1000).toISOString(),
-      betaId,
-    );
+    await db
+      .collection(COLLECTIONS.recoverySessions)
+      .doc(`${eventId}_${betaId}`)
+      .update({ deadlineAt: new Date(Date.now() - 1000).toISOString() });
     const lateRec = await fetch(`${baseUrl}/api/events/${eventId}/live/recovery/answer`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${leadBetaToken}` },

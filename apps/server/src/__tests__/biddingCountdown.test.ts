@@ -3,7 +3,8 @@ import path from 'node:path';
 import fs from 'node:fs';
 import http from 'node:http';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { createDatabase } from '../db/schema.js';
+import { COLLECTIONS } from '../db/firestoreTypes.js';
+import { createMemoryFirestore, type MemoryFirestore } from '../db/memoryFirestore.js';
 import { seedInitialData } from '../db/seed.js';
 import { createApp } from '../app.js';
 import { RealtimeHub } from '../realtime/hub.js';
@@ -19,10 +20,10 @@ describe('Server-Authoritative Automatic Bidding Countdown', () => {
   const eventId = 'evt_iete_electronic_auction';
   const alphaId = 'team_silicon_titans';
   const betaId = 'team_pulse_pioneers';
-  let db = createDatabase(dbPath);
+  let db: MemoryFirestore = createMemoryFirestore();
 
   beforeAll(async () => {
-    seedInitialData(db);
+    await seedInitialData(db);
     const hub = new RealtimeHub();
     const app = createApp({ db, jwtSecret: 'test-secret-bid-timer', hub });
     server = http.createServer(app);
@@ -51,10 +52,6 @@ describe('Server-Authoritative Automatic Bidding Countdown', () => {
 
   afterAll(async () => {
     await new Promise<void>((resolve) => server.close(() => resolve()));
-    db.close();
-    if (fs.existsSync(dbPath)) fs.unlinkSync(dbPath);
-    if (fs.existsSync(`${dbPath}-wal`)) fs.unlinkSync(`${dbPath}-wal`);
-    if (fs.existsSync(`${dbPath}-shm`)) fs.unlinkSync(`${dbPath}-shm`);
   });
 
   it('auto-locks expired bidding once across concurrent clients, rejects late bids, and keeps bids/question private', async () => {
@@ -85,11 +82,11 @@ describe('Server-Authoritative Automatic Bidding Countdown', () => {
     });
     expect(bidRes.status).toBe(201);
 
-    // Expire bidding_deadline_at on server clock
-    db.prepare(`UPDATE auction_rounds SET bidding_deadline_at = ? WHERE id = ?`).run(
-      new Date(Date.now() - 2000).toISOString(),
-      round.id,
-    );
+    // Expire biddingDeadlineAt on server clock
+    await db
+      .collection(COLLECTIONS.auctionRounds)
+      .doc(round.id)
+      .update({ biddingDeadlineAt: new Date(Date.now() - 2000).toISOString() });
 
     // Team Beta tries submitting a LATE bid -> MUST be rejected (400) AND auto-lock the round!
     const lateBidRes = await fetch(`${baseUrl}/api/events/${eventId}/live/rounds/${round.id}/bids`, {
@@ -111,10 +108,12 @@ describe('Server-Authoritative Automatic Bidding Countdown', () => {
     expect(checks.filter((c) => c.processed).length).toBe(0);
 
     // Exactly ONE BIDS_LOCKED activity logged for this round
-    const lockLogs = db
-      .prepare(`SELECT COUNT(*) as cnt FROM event_activities WHERE event_id = ? AND type = 'BIDS_LOCKED'`)
-      .get(eventId) as { cnt: number };
-    expect(lockLogs.cnt).toBe(1);
+    const actSnap = await db
+      .collection(COLLECTIONS.eventActivities)
+      .where('eventId', '==', eventId)
+      .where('type', '==', 'BIDS_LOCKED')
+      .get();
+    expect(actSnap.size).toBe(1);
 
     // Question & private bids still NOT revealed to Beta while BIDS_LOCKED
     const betaState = await fetch(`${baseUrl}/api/events/${eventId}/live/state`, {
@@ -163,10 +162,10 @@ describe('Server-Authoritative Automatic Bidding Countdown', () => {
     const r2 = ((await r2Res.json()) as { round: { id: string } }).round;
 
     // Preserve remaining bidding time across Pause & Resume
-    db.prepare(`UPDATE auction_rounds SET bidding_deadline_at = ? WHERE id = ?`).run(
-      new Date(Date.now() + 14_000).toISOString(),
-      r2.id,
-    );
+    await db
+      .collection(COLLECTIONS.auctionRounds)
+      .doc(r2.id)
+      .update({ biddingDeadlineAt: new Date(Date.now() + 14_000).toISOString() });
     const pausedRes = await fetch(`${baseUrl}/api/events/${eventId}/live/rounds/${r2.id}/pause`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${orgToken}` },
@@ -225,10 +224,8 @@ describe('Server-Authoritative Automatic Bidding Countdown', () => {
     const savedDeadline = r3.biddingDeadlineAt;
 
     await new Promise<void>((resolve) => server.close(() => resolve()));
-    db.close();
 
-    // Simulate server restarting from disk SQLite
-    db = createDatabase(dbPath);
+    // Simulate server cold-start reconnecting to persisted Firestore state
     const restartedHub = new RealtimeHub();
     const restartedApp = createApp({ db, jwtSecret: 'test-secret-bid-timer', hub: restartedHub });
     server = http.createServer(restartedApp);
@@ -253,12 +250,14 @@ describe('Server-Authoritative Automatic Bidding Countdown', () => {
     expect(restartedJson.currentRound.biddingDeadlineAt).toBe(savedDeadline);
 
     // If deadline passed while server was down, sweep immediately auto-locks cleanly
-    db.prepare(`UPDATE auction_rounds SET bidding_deadline_at = ? WHERE id = ?`).run(
-      new Date(Date.now() - 1500).toISOString(),
-      r3.id,
-    );
+    await db
+      .collection(COLLECTIONS.auctionRounds)
+      .doc(r3.id)
+      .update({ biddingDeadlineAt: new Date(Date.now() - 1500).toISOString() });
     const swept: string[] = [];
-    processAllExpiredDeadlines(db, (eid) => swept.push(eid));
+    await processAllExpiredDeadlines(db, (eid) => {
+      swept.push(eid);
+    });
     expect(swept).toEqual([eventId]);
 
     const afterSweep = await fetch(`${baseUrl}/api/events/${eventId}/live/state`, {

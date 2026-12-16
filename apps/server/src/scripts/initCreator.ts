@@ -1,7 +1,7 @@
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { loadOptionalEnvFile } from '../config.js';
-import { createDatabase } from '../db/schema.js';
+import { createAdminFirestore } from '../db/firestoreClient.js';
 import {
   DEFAULT_CREATOR_EMAIL,
   MIN_CREATOR_PASSWORD_LENGTH,
@@ -10,11 +10,6 @@ import {
 } from '../auth/creatorBootstrap.js';
 import { createFirebaseAdminCreatorClient } from '../auth/firebaseAdmin.js';
 
-/**
- * Strips ANSI escape sequences (including Windows Terminal bracketed paste markers
- * like `\x1b[200~` / `\x1b[201~` and arrow keys) so hidden password entry never
- * embeds terminal control codes into the saved password.
- */
 export function sanitizeTerminalPasswordChunk(chunk: string): string {
   return chunk.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '').replace(/\x1bO[A-Z]/g, '');
 }
@@ -25,10 +20,6 @@ export interface CreatorCliOptions {
   resetPassword: boolean;
 }
 
-/**
- * Parses CLI flags reliably across direct node/tsx invocation, npm workspace
- * forwarding (`npm_config_reset_password`), or explicit env opt-in.
- */
 export function parseCreatorCliOptions(
   argv: string[] = process.argv.slice(2),
   env: NodeJS.ProcessEnv = process.env,
@@ -149,84 +140,79 @@ async function main() {
   }
   const projectId = backendProjectId || frontendProjectId || 'bidding-68450';
 
-  const scriptDir = path.dirname(fileURLToPath(import.meta.url));
-  const defaultDbPath = path.resolve(scriptDir, '../../data/auction-hub.sqlite');
-  const dbPath = process.env.DB_PATH?.trim() || defaultDbPath;
+  const db = createAdminFirestore({
+    projectId,
+    serviceAccountJson: process.env.FIREBASE_SERVICE_ACCOUNT_JSON,
+  });
 
-  const db = createDatabase(dbPath);
-  try {
-    // Check DB preconditions & Firebase Admin credentials BEFORE prompting for passwords
-    assertCreatorBootstrapPreconditions(db, email, resetPassword);
+  await assertCreatorBootstrapPreconditions(db, email, resetPassword);
 
-    const adminClient = createFirebaseAdminCreatorClient({
-      projectId,
-      serviceAccountJson: process.env.FIREBASE_SERVICE_ACCOUNT_JSON,
-    });
+  const adminClient = createFirebaseAdminCreatorClient({
+    projectId,
+    serviceAccountJson: process.env.FIREBASE_SERVICE_ACCOUNT_JSON,
+  });
 
-    let password =
-      process.env.CREATOR_INIT_PASSWORD ?? process.env.BOOTSTRAP_CREATOR_PASSWORD ?? '';
-    if (!password) {
-      password = await promptHidden(
-        `Enter secure password for Creator (${email}, min ${MIN_CREATOR_PASSWORD_LENGTH} chars, hidden): `,
-      );
-      if (password.length < MIN_CREATOR_PASSWORD_LENGTH) {
-        throw new Error(
-          `Creator password must be at least ${MIN_CREATOR_PASSWORD_LENGTH} characters long.`,
-        );
-      }
-      const confirm = await promptHidden('Confirm Creator password (hidden): ');
-      if (password !== confirm) {
-        throw new Error('Passwords do not match.');
-      }
-    }
-
-    if (password !== password.trim()) {
-      console.warn(
-        '[AUCTION HUB] Warning: leading or trailing whitespace was detected in the supplied password.',
-      );
-    }
-
-    const result = await initializeCreatorAccount(db, adminClient, {
-      email,
-      password,
-      displayName,
-      resetPassword,
-    });
-
-    const webApiKey = process.env.VITE_FIREBASE_API_KEY?.trim() ?? '';
-    const firebasePasswordCheck = webApiKey
-      ? await verifyFirebasePasswordSignIn(webApiKey, email, password)
-      : ({ verified: false, code: 'MISSING_VITE_FIREBASE_API_KEY' } as const);
-
-    password = '';
-    console.log(
-      JSON.stringify(
-        {
-          ok: firebasePasswordCheck.verified,
-          action: result.action,
-          firebaseProjectId: projectId,
-          userId: result.userId,
-          email: result.email,
-          firebaseUid: result.firebaseUid,
-          platformRole: result.platformRole,
-          firebaseProviderIds: result.firebaseProviderIds,
-          firebaseEmailVerified: result.firebaseEmailVerified,
-          firebaseDisabled: result.firebaseDisabled,
-          firebasePasswordSignInCheck: firebasePasswordCheck,
-          databasePath: dbPath,
-        },
-        null,
-        2,
-      ),
+  let password =
+    process.env.CREATOR_INIT_PASSWORD ?? process.env.BOOTSTRAP_CREATOR_PASSWORD ?? '';
+  if (!password) {
+    password = await promptHidden(
+      `Enter secure password for Creator (${email}, min ${MIN_CREATOR_PASSWORD_LENGTH} chars, hidden): `,
     );
-
-    if (!firebasePasswordCheck.verified) {
+    if (password.length < MIN_CREATOR_PASSWORD_LENGTH) {
       throw new Error(
-        `Firebase Email/Password verification failed after update (${firebasePasswordCheck.code}). Verify VITE_FIREBASE_API_KEY and Email/Password sign-in provider in Firebase Console (${projectId}).`,
+        `Creator password must be at least ${MIN_CREATOR_PASSWORD_LENGTH} characters long.`,
       );
     }
-  } finally {
-    db.close();
+    const confirm = await promptHidden('Confirm Creator password (hidden): ');
+    if (password !== confirm) {
+      throw new Error('Passwords do not match.');
+    }
+  }
+
+  if (password !== password.trim()) {
+    console.warn(
+      '[AUCTION HUB] Warning: leading or trailing whitespace was detected in the supplied password.',
+    );
+  }
+
+  const result = await initializeCreatorAccount(db, adminClient, {
+    email,
+    password,
+    displayName,
+    resetPassword,
+  });
+
+  const webApiKey = process.env.VITE_FIREBASE_API_KEY?.trim() ?? '';
+  const firebasePasswordCheck = webApiKey
+    ? await verifyFirebasePasswordSignIn(webApiKey, email, password)
+    : ({ verified: false, code: 'MISSING_VITE_FIREBASE_API_KEY' } as const);
+
+  password = '';
+  console.log(
+    JSON.stringify(
+      {
+        ok: firebasePasswordCheck.verified,
+        action: result.action,
+        firebaseProjectId: projectId,
+        userId: result.userId,
+        email: result.email,
+        firebaseUid: result.firebaseUid,
+        platformRole: result.platformRole,
+        firebaseProviderIds: result.firebaseProviderIds,
+        firebaseEmailVerified: result.firebaseEmailVerified,
+        firebaseDisabled: result.firebaseDisabled,
+        firebasePasswordSignInCheck: firebasePasswordCheck,
+        databaseBackend: 'firestore',
+      },
+      null,
+      2,
+    ),
+  );
+
+  if (!firebasePasswordCheck.verified) {
+    throw new Error(
+      `Firebase Email/Password verification failed after update (${firebasePasswordCheck.code}). Verify VITE_FIREBASE_API_KEY and Email/Password sign-in provider in Firebase Console (${projectId}).`,
+    );
   }
 }
 

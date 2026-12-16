@@ -3,7 +3,7 @@ import path from 'node:path';
 import http from 'node:http';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { ELECTRONIC_AUCTION_CONFIG, IETE_RECOVERY_TOPICS } from '@auction-hub/shared';
-import { createDatabase } from '../db/schema.js';
+import { createMemoryFirestore } from '../db/memoryFirestore.js';
 import { seedInitialData } from '../db/seed.js';
 import { createApp } from '../app.js';
 
@@ -15,8 +15,8 @@ describe('Electronic Auction 40-Question Bank, Reveal Flow & Bug Regression Guar
 
   beforeAll(async () => {
     const mediaDir = path.join(os.tmpdir(), `auction-hub-test-ea40-${Date.now()}`);
-    const db = createDatabase(':memory:');
-    seedInitialData(db, mediaDir);
+    const db = createMemoryFirestore(mediaDir);
+    await seedInitialData(db, mediaDir);
     const app = createApp({ db, jwtSecret: 'test-secret-ea40', mediaDir });
     server = http.createServer(app);
     await new Promise<void>((resolve) => {

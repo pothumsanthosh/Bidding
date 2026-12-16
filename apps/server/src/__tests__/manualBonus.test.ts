@@ -1,6 +1,6 @@
 import http from 'node:http';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { createDatabase } from '../db/schema.js';
+import { createMemoryFirestore } from '../db/memoryFirestore.js';
 import { seedInitialData } from '../db/seed.js';
 import { createApp } from '../app.js';
 
@@ -18,8 +18,8 @@ describe('Manual Bonus Management (Organizer-Only, Idempotent & Concurrent)', ()
   const betaId = 'team_pulse_pioneers';
 
   beforeAll(async () => {
-    const db = createDatabase(':memory:');
-    seedInitialData(db);
+    const db = createMemoryFirestore();
+    await seedInitialData(db);
     const app = createApp({ db, jwtSecret: 'test-secret-manual-bonus' });
     server = http.createServer(app);
     await new Promise<void>((resolve) => {

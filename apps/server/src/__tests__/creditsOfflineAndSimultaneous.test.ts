@@ -1,7 +1,7 @@
 import http from 'node:http';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { ELECTRONIC_AUCTION_CONFIG, EVENT_TEMPLATES } from '@auction-hub/shared';
-import { createDatabase } from '../db/schema.js';
+import { createMemoryFirestore } from '../db/memoryFirestore.js';
 import { seedInitialData } from '../db/seed.js';
 import { createApp } from '../app.js';
 
@@ -10,8 +10,8 @@ describe('Phase 8, 9, 10 & 11 — Credits, Offline Mode, Leaderboard, Analytics 
   let baseUrl: string;
 
   beforeAll(async () => {
-    const db = createDatabase(':memory:');
-    seedInitialData(db);
+    const db = createMemoryFirestore();
+    await seedInitialData(db);
     const app = createApp({ db, jwtSecret: 'test-secret-credits-offline' });
     server = http.createServer(app);
     await new Promise<void>((resolve) => {

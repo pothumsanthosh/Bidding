@@ -1,298 +1,324 @@
 import { Router } from 'express';
-import type { DatabaseSync } from 'node:sqlite';
-import { queryAll, queryOne } from '../db/schema.js';
-import { requireAuth, requirePortalRole, type AuthenticatedRequest } from '../middleware/auth.js';
+import { COLLECTIONS, type FirestoreDb } from '../db/firestoreTypes.js';
+import { asyncHandler, requireAuth, requirePortalRole, type AuthenticatedRequest } from '../middleware/auth.js';
 import { getEventAccess } from '../middleware/eventAccess.js';
 
-export function createAnalyticsRouter(db: DatabaseSync) {
+export function createAnalyticsRouter(db: FirestoreDb) {
   const router = Router({ mergeParams: true });
 
-  router.get('/leaderboard', (req: AuthenticatedRequest, res) => {
-    const eventId = String(req.params.eventId);
-    const access = getEventAccess(db, eventId, req.user);
-    if (!access) {
-      res.status(404).json({ error: 'Event not found.' });
-      return;
-    }
-    if (!access.canView) {
-      res.status(403).json({ error: 'This event is private.' });
-      return;
-    }
+  router.get(
+    '/leaderboard',
+    asyncHandler(async (req: AuthenticatedRequest, res) => {
+      const eventId = String(req.params.eventId);
+      const access = await getEventAccess(db, eventId, req.user);
+      if (!access) {
+        res.status(404).json({ error: 'Event not found.' });
+        return;
+      }
+      if (!access.canView) {
+        res.status(403).json({ error: 'This event is private.' });
+        return;
+      }
 
-    const teams = queryAll<{
-      id: string;
-      name: string;
-      logoUrl: string | null;
-      avatarUrl: string | null;
-      balance: number;
-      correctAnswers: number;
-      incorrectAnswers: number;
-      recoveryUsed: number;
-      status: string;
-    }>(
-      db,
-      `SELECT id, name, logo_url as logoUrl, avatar_url as avatarUrl, balance, correct_answers as correctAnswers,
-              incorrect_answers as incorrectAnswers, recovery_used as recoveryUsed, status
-       FROM teams WHERE event_id = ?
-       ORDER BY balance DESC, correct_answers DESC, created_at ASC`,
-      eventId,
-    );
+      const [teamsSnap, snapsSnap] = await Promise.all([
+        db.collection(COLLECTIONS.teams).where('eventId', '==', eventId).get(),
+        db.collection(COLLECTIONS.leaderboardSnapshots).where('eventId', '==', eventId).get(),
+      ]);
 
-    const prevSnap = queryOne<{ rankings_json: string }>(
-      db,
-      `SELECT rankings_json FROM leaderboard_snapshots WHERE event_id = ? ORDER BY created_at DESC LIMIT 1 OFFSET 1`,
-      eventId,
-    );
-    const prevRankMap = new Map<string, number>();
-    if (prevSnap) {
-      const parsed = JSON.parse(prevSnap.rankings_json) as Array<{ teamId: string }>;
-      parsed.forEach((p, idx) => prevRankMap.set(p.teamId, idx + 1));
-    }
+      const teams = teamsSnap.docs
+        .map((d) => {
+          const t = d.data()!;
+          return {
+            id: d.id,
+            name: String(t.name ?? ''),
+            logoUrl: (t.logoUrl ?? null) as string | null,
+            avatarUrl: (t.avatarUrl ?? null) as string | null,
+            balance: Number(t.balance ?? 0),
+            correctAnswers: Number(t.correctAnswers ?? 0),
+            incorrectAnswers: Number(t.incorrectAnswers ?? 0),
+            recoveryUsed: Number(t.recoveryUsed ?? 0),
+            status: String(t.status ?? 'ACTIVE'),
+            createdAt: String(t.createdAt ?? ''),
+          };
+        })
+        .sort((a, b) => {
+          if (b.balance !== a.balance) return b.balance - a.balance;
+          if (b.correctAnswers !== a.correctAnswers) return b.correctAnswers - a.correctAnswers;
+          return a.createdAt.localeCompare(b.createdAt);
+        });
 
-    const starting = access.event.config.startingCredits;
-    const leaderboard = teams.map((t, idx) => ({
-      rank: idx + 1,
-      previousRank: prevRankMap.get(t.id) ?? null,
-      teamId: t.id,
-      teamName: t.name,
-      logoUrl: t.logoUrl,
-      avatarUrl: t.avatarUrl,
-      balance: t.balance,
-      netChange: t.balance - starting,
-      correctAnswers: t.correctAnswers,
-      incorrectAnswers: t.incorrectAnswers,
-      recoveryUsed: t.recoveryUsed,
-      status: t.status,
-    }));
+      const sortedSnaps = snapsSnap.docs
+        .map((d) => d.data()!)
+        .sort((a, b) => String(b.createdAt ?? '').localeCompare(String(a.createdAt ?? '')));
+      const prevSnap = sortedSnaps[1];
+      const prevRankMap = new Map<string, number>();
+      if (prevSnap) {
+        const rankings = Array.isArray(prevSnap.rankings)
+          ? (prevSnap.rankings as Array<{ teamId: string }>)
+          : typeof prevSnap.rankingsJson === 'string'
+            ? (JSON.parse(prevSnap.rankingsJson) as Array<{ teamId: string }>)
+            : [];
+        rankings.forEach((p, idx) => prevRankMap.set(p.teamId, idx + 1));
+      }
 
-    res.json({
-      event: {
-        id: access.event.id,
-        name: access.event.name,
-        subtitle: access.event.subtitle,
-        status: access.event.status,
-        startingCredits: starting,
-      },
-      leaderboard,
-      winner: access.event.status === 'COMPLETED' && leaderboard[0] ? leaderboard[0] : null,
-    });
-  });
+      const starting = access.event.config.startingCredits;
+      const leaderboard = teams.map((t, idx) => ({
+        rank: idx + 1,
+        previousRank: prevRankMap.get(t.id) ?? null,
+        teamId: t.id,
+        teamName: t.name,
+        logoUrl: t.logoUrl,
+        avatarUrl: t.avatarUrl,
+        balance: t.balance,
+        netChange: t.balance - starting,
+        correctAnswers: t.correctAnswers,
+        incorrectAnswers: t.incorrectAnswers,
+        recoveryUsed: t.recoveryUsed,
+        status: t.status,
+      }));
 
-  router.get('/history', requireAuth, (req: AuthenticatedRequest, res) => {
-    const eventId = String(req.params.eventId);
-    const access = getEventAccess(db, eventId, req.user);
-    if (!access || !access.canView) {
-      res.status(403).json({ error: 'Access denied.' });
-      return;
-    }
+      res.json({
+        event: {
+          id: access.event.id,
+          name: access.event.name,
+          subtitle: access.event.subtitle,
+          status: access.event.status,
+          startingCredits: starting,
+        },
+        leaderboard,
+        winner: access.event.status === 'COMPLETED' && leaderboard[0] ? leaderboard[0] : null,
+      });
+    }),
+  );
 
-    const rounds = queryAll<{
-      id: string;
-      roundNumber: number;
-      category: string;
-      difficulty: string;
-      openingBid: number;
-      rewardMultiplier: number;
-      status: string;
-      rankedBiddersJson: string;
-      winningTeamId: string | null;
-      outcomeSummary: string | null;
-      createdAt: string;
-    }>(
-      db,
-      `SELECT id, round_number as roundNumber, category, difficulty, opening_bid as openingBid,
-              reward_multiplier as rewardMultiplier, status, ranked_bidders_json as rankedBiddersJson,
-              winning_team_id as winningTeamId, outcome_summary as outcomeSummary, created_at as createdAt
-       FROM auction_rounds WHERE event_id = ? ORDER BY round_number DESC`,
-      eventId,
-    );
+  router.get(
+    '/history',
+    requireAuth,
+    asyncHandler(async (req: AuthenticatedRequest, res) => {
+      const eventId = String(req.params.eventId);
+      const access = await getEventAccess(db, eventId, req.user);
+      if (!access || !access.canView) {
+        res.status(403).json({ error: 'Access denied.' });
+        return;
+      }
 
-    const isOperator = access.hasPermission('event:operate_auction');
-    const safeRounds = rounds.map((r) => {
-      const revealed =
-        isOperator || r.status === 'AUCTION_COMPLETED' || r.status === 'ROUND_COMPLETED';
-      return {
-        id: r.id,
-        roundNumber: r.roundNumber,
-        category: r.category,
-        difficulty: r.difficulty,
-        openingBid: r.openingBid,
-        rewardMultiplier: r.rewardMultiplier,
-        status: r.status,
-        rankedBidders: revealed ? JSON.parse(r.rankedBiddersJson || '[]') : [],
-        winningTeamId: r.winningTeamId,
-        outcomeSummary: r.outcomeSummary,
-        createdAt: r.createdAt,
-      };
-    });
+      const [roundsSnap, activitiesSnap, offlineSnap] = await Promise.all([
+        db.collection(COLLECTIONS.auctionRounds).where('eventId', '==', eventId).get(),
+        db.collection(COLLECTIONS.eventActivities).where('eventId', '==', eventId).get(),
+        db.collection(COLLECTIONS.offlineReconciliations).where('eventId', '==', eventId).get(),
+      ]);
 
-    const activities = queryAll(
-      db,
-      `SELECT id, actor_role as actorRole, type, message, created_at as createdAt
-       FROM event_activities WHERE event_id = ? ORDER BY created_at DESC LIMIT 100`,
-      eventId,
-    );
+      const isOperator = access.hasPermission('event:operate_auction');
+      const rounds = roundsSnap.docs
+        .map((d) => {
+          const r = d.data()!;
+          const status = String(r.status ?? '');
+          const revealed =
+            isOperator || status === 'AUCTION_COMPLETED' || status === 'ROUND_COMPLETED';
+          const ranked = Array.isArray(r.rankedBidders) ? r.rankedBidders : [];
+          return {
+            id: d.id,
+            roundNumber: Number(r.roundNumber ?? 0),
+            category: String(r.category ?? ''),
+            difficulty: String(r.difficulty ?? ''),
+            openingBid: Number(r.openingBid ?? 0),
+            rewardMultiplier: Number(r.rewardMultiplier ?? 1),
+            status,
+            rankedBidders: revealed ? ranked : [],
+            winningTeamId: (r.winningTeamId ?? null) as string | null,
+            outcomeSummary: (r.outcomeSummary ?? null) as string | null,
+            createdAt: String(r.createdAt ?? ''),
+          };
+        })
+        .sort((a, b) => b.roundNumber - a.roundNumber);
 
-    const offlineBatches = queryAll<{
-      id: string;
-      batchReference: string;
-      entriesJson: string;
-      previewJson: string;
-      createdAt: string;
-    }>(
-      db,
-      `SELECT id, batch_reference as batchReference, entries_json as entriesJson, preview_json as previewJson, created_at as createdAt
-       FROM offline_reconciliations WHERE event_id = ? ORDER BY created_at DESC`,
-      eventId,
-    );
+      const activities = activitiesSnap.docs
+        .map((d) => {
+          const a = d.data()!;
+          return {
+            id: d.id,
+            actorRole: String(a.actorRole ?? ''),
+            type: String(a.type ?? ''),
+            message: String(a.message ?? ''),
+            createdAt: String(a.createdAt ?? ''),
+          };
+        })
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+        .slice(0, 100);
 
-    res.json({
-      event: access.event,
-      rounds: safeRounds,
-      activities,
-      offlineBatches: offlineBatches.map((b) => ({
-        id: b.id,
-        batchReference: b.batchReference,
-        entries: JSON.parse(b.entriesJson),
-        preview: JSON.parse(b.previewJson),
-        createdAt: b.createdAt,
-      })),
-    });
-  });
+      const offlineBatches = offlineSnap.docs
+        .map((d) => {
+          const b = d.data()!;
+          return {
+            id: d.id,
+            batchReference: String(b.batchReference ?? ''),
+            entries: b.entries ?? [],
+            preview: b.preview ?? [],
+            createdAt: String(b.createdAt ?? ''),
+          };
+        })
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
 
-  router.get('/analytics', requirePortalRole('ORGANIZER'), (req: AuthenticatedRequest, res) => {
-    const eventId = String(req.params.eventId);
-    const access = getEventAccess(db, eventId, req.user);
-    if (!access) {
-      res.status(404).json({ error: 'Event not found.' });
-      return;
-    }
-    if (!access.hasPermission('event:view_analytics')) {
-      res.status(403).json({ error: 'Analytics access is restricted to event organizers and admins.' });
-      return;
-    }
+      res.json({
+        event: access.event,
+        rounds,
+        activities,
+        offlineBatches,
+      });
+    }),
+  );
 
-    const counts = queryOne<Record<string, number>>(
-      db,
-      `SELECT
-        (SELECT COUNT(*) FROM team_members WHERE event_id = ?) as totalParticipants,
-        (SELECT COUNT(*) FROM teams WHERE event_id = ?) as totalTeams,
-        (SELECT COUNT(*) FROM auction_rounds WHERE event_id = ? AND status = 'ROUND_COMPLETED') as completedRounds,
-        (SELECT COUNT(*) FROM bids WHERE event_id = ?) as totalBids,
-        (SELECT COALESCE(SUM(correct_answers), 0) FROM teams WHERE event_id = ?) as correctAnswers,
-        (SELECT COALESCE(SUM(incorrect_answers), 0) FROM teams WHERE event_id = ?) as incorrectAnswers`,
-      eventId,
-      eventId,
-      eventId,
-      eventId,
-      eventId,
-      eventId,
-    );
+  router.get(
+    '/analytics',
+    requirePortalRole('ORGANIZER'),
+    asyncHandler(async (req: AuthenticatedRequest, res) => {
+      const eventId = String(req.params.eventId);
+      const access = await getEventAccess(db, eventId, req.user);
+      if (!access) {
+        res.status(404).json({ error: 'Event not found.' });
+        return;
+      }
+      if (!access.hasPermission('event:view_analytics')) {
+        res.status(403).json({
+          error: 'Analytics access is restricted to event organizers and admins.',
+        });
+        return;
+      }
 
-    const txTotals = queryOne<{ distributed: number; deducted: number }>(
-      db,
-      `SELECT
-        COALESCE(SUM(CASE WHEN amount > 0 AND type != 'STARTING_BALANCE' THEN amount ELSE 0 END), 0) as distributed,
-        COALESCE(SUM(CASE WHEN amount < 0 AND type != 'BID_LOCK' THEN ABS(amount) ELSE 0 END), 0) as deducted
-       FROM transactions WHERE event_id = ?`,
-      eventId,
-    );
+      const [tmSnap, teamsSnap, roundsSnap, bidsSnap, txSnap, activitiesSnap] = await Promise.all([
+        db.collection(COLLECTIONS.teamMembers).where('eventId', '==', eventId).get(),
+        db.collection(COLLECTIONS.teams).where('eventId', '==', eventId).get(),
+        db.collection(COLLECTIONS.auctionRounds).where('eventId', '==', eventId).get(),
+        db.collection(COLLECTIONS.bids).where('eventId', '==', eventId).get(),
+        db.collection(COLLECTIONS.transactions).where('eventId', '==', eventId).get(),
+        db.collection(COLLECTIONS.eventActivities).where('eventId', '==', eventId).get(),
+      ]);
 
-    const teamPerformance = queryAll(
-      db,
-      `SELECT name as teamName, balance, correct_answers as correctAnswers, incorrect_answers as incorrectAnswers
-       FROM teams WHERE event_id = ? ORDER BY balance DESC`,
-      eventId,
-    );
+      let correctAnswers = 0;
+      let incorrectAnswers = 0;
+      const teamPerformance = teamsSnap.docs
+        .map((d) => {
+          const t = d.data()!;
+          const c = Number(t.correctAnswers ?? 0);
+          const inc = Number(t.incorrectAnswers ?? 0);
+          correctAnswers += c;
+          incorrectAnswers += inc;
+          return {
+            teamName: String(t.name ?? ''),
+            balance: Number(t.balance ?? 0),
+            correctAnswers: c,
+            incorrectAnswers: inc,
+          };
+        })
+        .sort((a, b) => b.balance - a.balance);
 
-    const rounds = queryAll<{
-      roundNumber: number;
-      category: string;
-      difficulty: string;
-      rankedBiddersJson: string;
-      winningTeamId: string | null;
-    }>(
-      db,
-      `SELECT round_number as roundNumber, category, difficulty, ranked_bidders_json as rankedBiddersJson, winning_team_id as winningTeamId
-       FROM auction_rounds WHERE event_id = ? ORDER BY round_number ASC`,
-      eventId,
-    );
+      let completedRounds = 0;
+      const roundPerformance = roundsSnap.docs
+        .map((d) => {
+          const r = d.data()!;
+          if (r.status === 'ROUND_COMPLETED') completedRounds += 1;
+          const ranked = Array.isArray(r.rankedBidders)
+            ? (r.rankedBidders as Array<{ amount: number }>)
+            : [];
+          const topBid = ranked[0]?.amount ?? 0;
+          const avgBid =
+            ranked.length > 0
+              ? Math.round(ranked.reduce((s, b) => s + b.amount, 0) / ranked.length)
+              : 0;
+          return {
+            roundNumber: Number(r.roundNumber ?? 0),
+            round: `R${Number(r.roundNumber ?? 0)}`,
+            category: String(r.category ?? ''),
+            difficulty: String(r.difficulty ?? ''),
+            topBid,
+            avgBid,
+            hadWinner: Boolean(r.winningTeamId),
+          };
+        })
+        .sort((a, b) => a.roundNumber - b.roundNumber)
+        .map(({ roundNumber: _rn, ...rest }) => rest);
 
-    const roundPerformance = rounds.map((r) => {
-      const ranked = JSON.parse(r.rankedBiddersJson || '[]') as Array<{ amount: number }>;
-      const topBid = ranked[0]?.amount ?? 0;
-      const avgBid =
-        ranked.length > 0
-          ? Math.round(ranked.reduce((s, b) => s + b.amount, 0) / ranked.length)
-          : 0;
-      return {
-        round: `R${r.roundNumber}`,
-        category: r.category,
-        difficulty: r.difficulty,
-        topBid,
-        avgBid,
-        hadWinner: Boolean(r.winningTeamId),
-      };
-    });
+      let distributed = 0;
+      let deducted = 0;
+      for (const doc of txSnap.docs) {
+        const tx = doc.data()!;
+        const amt = Number(tx.amount ?? 0);
+        const type = String(tx.type ?? '');
+        if (amt > 0 && type !== 'STARTING_BALANCE') distributed += amt;
+        if (amt < 0 && type !== 'BID_LOCK') deducted += Math.abs(amt);
+      }
 
-    const timeline = queryAll(
-      db,
-      `SELECT id, actor_role as actorRole, type, message, created_at as createdAt
-       FROM event_activities WHERE event_id = ? ORDER BY created_at DESC LIMIT 30`,
-      eventId,
-    );
+      const timeline = activitiesSnap.docs
+        .map((d) => {
+          const a = d.data()!;
+          return {
+            id: d.id,
+            actorRole: String(a.actorRole ?? ''),
+            type: String(a.type ?? ''),
+            message: String(a.message ?? ''),
+            createdAt: String(a.createdAt ?? ''),
+          };
+        })
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+        .slice(0, 30);
 
-    res.json({
-      event: access.event,
-      summary: {
-        totalParticipants: counts?.totalParticipants ?? 0,
-        totalTeams: counts?.totalTeams ?? 0,
-        completedRounds: counts?.completedRounds ?? 0,
-        totalBids: counts?.totalBids ?? 0,
-        correctAnswers: counts?.correctAnswers ?? 0,
-        incorrectAnswers: counts?.incorrectAnswers ?? 0,
-        totalCreditsDistributed: txTotals?.distributed ?? 0,
-        totalCreditsDeducted: txTotals?.deducted ?? 0,
-      },
-      teamPerformance,
-      roundPerformance,
-      timeline,
-    });
-  });
+      res.json({
+        event: access.event,
+        summary: {
+          totalParticipants: tmSnap.size,
+          totalTeams: teamsSnap.size,
+          completedRounds,
+          totalBids: bidsSnap.size,
+          correctAnswers,
+          incorrectAnswers,
+          totalCreditsDistributed: distributed,
+          totalCreditsDeducted: deducted,
+        },
+        teamPerformance,
+        roundPerformance,
+        timeline,
+      });
+    }),
+  );
 
-  router.get('/analytics/export.csv', requirePortalRole('ORGANIZER'), (req: AuthenticatedRequest, res) => {
-    const eventId = String(req.params.eventId);
-    const access = getEventAccess(db, eventId, req.user);
-    if (!access || !access.hasPermission('event:view_analytics')) {
-      res.status(403).json({ error: 'Unauthorized.' });
-      return;
-    }
+  router.get(
+    '/analytics/export.csv',
+    requirePortalRole('ORGANIZER'),
+    asyncHandler(async (req: AuthenticatedRequest, res) => {
+      const eventId = String(req.params.eventId);
+      const access = await getEventAccess(db, eventId, req.user);
+      if (!access || !access.hasPermission('event:view_analytics')) {
+        res.status(403).json({ error: 'Unauthorized.' });
+        return;
+      }
 
-    const teams = queryAll<{
-      name: string;
-      balance: number;
-      correctAnswers: number;
-      incorrectAnswers: number;
-      recoveryUsed: number;
-      status: string;
-    }>(
-      db,
-      `SELECT name, balance, correct_answers as correctAnswers, incorrect_answers as incorrectAnswers, recovery_used as recoveryUsed, status
-       FROM teams WHERE event_id = ? ORDER BY balance DESC`,
-      eventId,
-    );
+      const teamsSnap = await db.collection(COLLECTIONS.teams).where('eventId', '==', eventId).get();
+      const teams = teamsSnap.docs
+        .map((d) => {
+          const t = d.data()!;
+          return {
+            name: String(t.name ?? ''),
+            balance: Number(t.balance ?? 0),
+            correctAnswers: Number(t.correctAnswers ?? 0),
+            incorrectAnswers: Number(t.incorrectAnswers ?? 0),
+            recoveryUsed: Number(t.recoveryUsed ?? 0),
+            status: String(t.status ?? 'ACTIVE'),
+          };
+        })
+        .sort((a, b) => b.balance - a.balance);
 
-    const lines = [
-      'Rank,Team Name,Final Balance,Correct Answers,Incorrect Answers,Recovery Used,Status',
-      ...teams.map(
-        (t, idx) =>
-          `${idx + 1},"${t.name.replace(/"/g, '""')}",${t.balance},${t.correctAnswers},${t.incorrectAnswers},${t.recoveryUsed},${t.status}`,
-      ),
-    ];
-    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
-    res.setHeader('Content-Disposition', `attachment; filename="analytics-${eventId}.csv"`);
-    res.send(lines.join('\n'));
-  });
+      const lines = [
+        'Rank,Team Name,Final Balance,Correct Answers,Incorrect Answers,Recovery Used,Status',
+        ...teams.map(
+          (t, idx) =>
+            `${idx + 1},"${t.name.replace(/"/g, '""')}",${t.balance},${t.correctAnswers},${t.incorrectAnswers},${t.recoveryUsed},${t.status}`,
+        ),
+      ];
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+      res.setHeader('Content-Disposition', `attachment; filename="analytics-${eventId}.csv"`);
+      res.send(lines.join('\n'));
+    }),
+  );
 
   return router;
 }

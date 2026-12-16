@@ -1,14 +1,28 @@
 import crypto from 'node:crypto';
 import { Router } from 'express';
-import type { DatabaseSync } from 'node:sqlite';
 import { manualBonusSchema, manualCreditSchema, offlineBatchSchema } from '@auction-hub/shared';
 import { z } from 'zod';
-import { queryAll, queryOne, runInTransaction } from '../db/schema.js';
-import { requireAuth, requirePortalRole, type AuthenticatedRequest } from '../middleware/auth.js';
+import {
+  COLLECTIONS,
+  encodeLockPart,
+  type FirestoreDb,
+} from '../db/firestoreTypes.js';
+import {
+  asyncHandler,
+  requireAuth,
+  requirePortalRole,
+  type AuthenticatedRequest,
+} from '../middleware/auth.js';
 import { getEventAccess } from '../middleware/eventAccess.js';
-import { applyTeamCreditDelta, awardManualBonus } from '../engine/auctionService.js';
-import { logEventActivity } from './events.js';
+import {
+  applyTeamCreditDelta,
+  applyTeamCreditDeltaInTx,
+  awardManualBonus,
+  type TxPreloadedCreditState,
+} from '../engine/auctionService.js';
+import { publishEventSync } from '../realtime/eventSync.js';
 import type { RealtimeHub } from '../realtime/hub.js';
+import { logEventActivityInTx } from './events.js';
 
 const toggleOfflineSchema = z.object({
   offlineModeActive: z.boolean(),
@@ -23,547 +37,681 @@ function csvEscape(val: unknown): string {
   return str;
 }
 
-export function createCreditsRouter(db: DatabaseSync, hub?: RealtimeHub) {
+export function createCreditsRouter(db: FirestoreDb, hub?: RealtimeHub) {
   const router = Router({ mergeParams: true });
 
-  router.get('/', requireAuth, (req: AuthenticatedRequest, res) => {
-    if (req.user?.platformRole === 'CREATOR') {
-      res.status(403).json({ error: 'Platform Owner monitoring cannot access event credit ledgers.' });
-      return;
-    }
-    const eventId = String(req.params.eventId);
-    const access = getEventAccess(db, eventId, req.user);
-    if (!access) {
-      res.status(404).json({ error: 'Event not found.' });
-      return;
-    }
-    if (!access.canView) {
-      res.status(403).json({ error: 'Access denied.' });
-      return;
-    }
-
-    const { teamId, type, roundId, from, to } = req.query as Record<string, string | undefined>;
-
-    const teams = queryAll<{ id: string; name: string; balance: number; status: string }>(
-      db,
-      `SELECT id, name, balance, status FROM teams WHERE event_id = ? ORDER BY name ASC`,
-      eventId,
-    );
-
-    const canAdjustCredits =
-      req.user!.platformRole === 'ORGANIZER' && access.hasPermission('event:adjust_credits');
-    const canManageOffline =
-      req.user!.platformRole === 'ORGANIZER' && access.hasPermission('event:manage_offline');
-
-    const conditions = ['tx.event_id = ?'];
-    const params: unknown[] = [eventId];
-    // Never expose other teams' private manual/bonus ledger details to ordinary participants
-    if (!canAdjustCredits && req.user!.platformRole !== 'ORGANIZER') {
-      const memberTeam = queryOne<{ team_id: string }>(
-        db,
-        `SELECT team_id FROM team_members WHERE event_id = ? AND user_id = ?`,
-        eventId,
-        req.user!.id,
-      );
-      if (!memberTeam) {
-        conditions.push('1 = 0');
-      } else {
-        conditions.push('tx.team_id = ?');
-        params.push(memberTeam.team_id);
-      }
-    }
-    if (teamId) {
-      conditions.push('tx.team_id = ?');
-      params.push(teamId);
-    }
-    if (type) {
-      conditions.push('tx.type = ?');
-      params.push(type);
-    }
-    if (roundId) {
-      conditions.push('tx.round_id = ?');
-      params.push(roundId);
-    }
-    if (from) {
-      conditions.push('tx.created_at >= ?');
-      params.push(from.length === 10 ? `${from}T00:00:00.000Z` : from);
-    }
-    if (to) {
-      conditions.push('tx.created_at <= ?');
-      params.push(to.length === 10 ? `${to}T23:59:59.999Z` : to);
-    }
-
-    const transactions = queryAll(
-      db,
-      `SELECT tx.id, tx.idempotency_key as idempotencyKey, tx.event_id as eventId, tx.team_id as teamId,
-              t.name as teamName, tx.round_id as roundId, tx.previous_balance as previousBalance,
-              tx.amount, tx.new_balance as newBalance, tx.type, tx.reason,
-              tx.admin_user_id as adminUserId, u.display_name as adminName, tx.created_at as createdAt
-       FROM transactions tx
-       JOIN teams t ON t.id = tx.team_id
-       LEFT JOIN users u ON u.id = tx.admin_user_id
-       WHERE ${conditions.join(' AND ')}
-       ORDER BY tx.created_at DESC`,
-      ...params,
-    );
-
-    const rounds = queryAll(
-      db,
-      `SELECT id, round_number as roundNumber, category, difficulty FROM auction_rounds WHERE event_id = ? ORDER BY round_number ASC`,
-      eventId,
-    );
-
-    const offlineBatches = queryAll<{
-      id: string;
-      batchReference: string;
-      entriesJson: string;
-      previewJson: string;
-      confirmedByUserId: string;
-      createdAt: string;
-    }>(
-      db,
-      `SELECT id, batch_reference as batchReference, entries_json as entriesJson, preview_json as previewJson,
-              confirmed_by_user_id as confirmedByUserId, created_at as createdAt
-       FROM offline_reconciliations WHERE event_id = ? ORDER BY created_at DESC`,
-      eventId,
-    );
-
-    res.json({
-      event: access.event,
-      canAdjustCredits,
-      canManageOffline,
-      teams,
-      rounds,
-      transactions,
-      offlineBatches: offlineBatches.map((b) => ({
-        id: b.id,
-        batchReference: b.batchReference,
-        entries: JSON.parse(b.entriesJson),
-        preview: JSON.parse(b.previewJson),
-        confirmedByUserId: b.confirmedByUserId,
-        createdAt: b.createdAt,
-      })),
-    });
-  });
-
-  router.post('/adjust', requirePortalRole('ORGANIZER'), (req: AuthenticatedRequest, res) => {
-    const eventId = String(req.params.eventId);
-    const access = getEventAccess(db, eventId, req.user);
-    if (!access) {
-      res.status(404).json({ error: 'Event not found.' });
-      return;
-    }
-    if (!access.hasPermission('event:adjust_credits')) {
-      res.status(403).json({
-        error: 'Unauthorized: only authorized admins or the organizer can adjust official credits.',
-      });
-      return;
-    }
-
-    const parsed = manualCreditSchema.safeParse(req.body);
-    if (!parsed.success) {
-      res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid credit adjustment.' });
-      return;
-    }
-
-    const d = parsed.data;
-    const delta = d.direction === 'CREDIT' ? d.amount : -d.amount;
-    const txType = d.direction === 'CREDIT' ? 'MANUAL_CREDIT' : 'MANUAL_DEBIT';
-
-    try {
-      const result = runInTransaction(db, () => {
-        const applied = applyTeamCreditDelta(db, {
-          eventId,
-          teamId: d.teamId,
-          roundId: d.roundId ?? null,
-          delta,
-          type: txType,
-          reason: d.reason,
-          adminUserId: req.user!.id,
-          idempotencyKey: d.idempotencyKey,
-        });
-
-        if (applied.duplicate) {
-          return { duplicate: true as const, transactionId: applied.transactionId };
-        }
-
-        const team = queryOne<{ name: string }>(db, `SELECT name FROM teams WHERE id = ?`, d.teamId);
-        logEventActivity(
-          db,
-          eventId,
-          req.user!.id,
-          access.role ?? 'EVENT_ORGANIZER',
-          txType,
-          `Manual ${d.direction.toLowerCase()} of ${d.amount} cr for ${team?.name ?? d.teamId}: "${d.reason}"`,
-        );
-
-        return { ...applied, duplicate: false as const };
-      });
-
-      if (result.duplicate) {
-        res.status(409).json({
-          error: 'Duplicate transaction blocked (idempotencyKey already committed).',
-          transactionId: result.transactionId,
+  router.get(
+    '/',
+    requireAuth,
+    asyncHandler(async (req: AuthenticatedRequest, res) => {
+      if (req.user?.platformRole === 'CREATOR') {
+        res.status(403).json({
+          error: 'Platform Owner monitoring cannot access event credit ledgers.',
         });
         return;
       }
+      const eventId = String(req.params.eventId);
+      const access = await getEventAccess(db, eventId, req.user);
+      if (!access) {
+        res.status(404).json({ error: 'Event not found.' });
+        return;
+      }
+      if (!access.canView) {
+        res.status(403).json({ error: 'Access denied.' });
+        return;
+      }
 
-      hub?.broadcastEventSync(eventId, 'MANUAL_CREDIT_ADJUSTED');
-      res.status(201).json(result);
-    } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'Credit adjustment failed.' });
-    }
-  });
+      const { teamId, type, roundId, from, to } = req.query as Record<string, string | undefined>;
+      const canAdjustCredits =
+        req.user!.platformRole === 'ORGANIZER' && access.hasPermission('event:adjust_credits');
+      const canManageOffline =
+        req.user!.platformRole === 'ORGANIZER' && access.hasPermission('event:manage_offline');
 
-  router.post('/manual-bonus', requirePortalRole('ORGANIZER'), (req: AuthenticatedRequest, res) => {
-    const eventId = String(req.params.eventId);
-    const access = getEventAccess(db, eventId, req.user);
-    if (!access) {
-      res.status(404).json({ error: 'Event not found.' });
-      return;
-    }
-    if (!access.hasPermission('event:adjust_credits')) {
-      res.status(403).json({
-        error: 'Unauthorized: only the owning organizer or authorized admin can award manual bonuses.',
+      const [teamsSnap, txSnap, roundsSnap, offlineSnap, myTmSnap] = await Promise.all([
+        db.collection(COLLECTIONS.teams).where('eventId', '==', eventId).get(),
+        db.collection(COLLECTIONS.transactions).where('eventId', '==', eventId).get(),
+        db.collection(COLLECTIONS.auctionRounds).where('eventId', '==', eventId).get(),
+        db.collection(COLLECTIONS.offlineReconciliations).where('eventId', '==', eventId).get(),
+        !canAdjustCredits && req.user!.platformRole !== 'ORGANIZER'
+          ? db.collection(COLLECTIONS.teamMembers).doc(`${eventId}_${req.user!.id}`).get()
+          : Promise.resolve(null),
+      ]);
+
+      const teams = teamsSnap.docs
+        .map((d) => {
+          const t = d.data()!;
+          return {
+            id: d.id,
+            name: String(t.name ?? ''),
+            balance: Number(t.balance ?? 0),
+            status: String(t.status ?? 'ACTIVE'),
+          };
+        })
+        .sort((a, b) => a.name.localeCompare(b.name));
+
+      const teamNameById = new Map(teams.map((t) => [t.id, t.name]));
+
+      const restrictedTeamId =
+        !canAdjustCredits && req.user!.platformRole !== 'ORGANIZER'
+          ? (myTmSnap?.exists ? String(myTmSnap.data()?.teamId ?? '') : '__NONE__')
+          : null;
+
+      const fromIso = from ? (from.length === 10 ? `${from}T00:00:00.000Z` : from) : null;
+      const toIso = to ? (to.length === 10 ? `${to}T23:59:59.999Z` : to) : null;
+
+      const filteredTxDocs = txSnap.docs.filter((d) => {
+        const x = d.data()!;
+        const xTeamId = String(x.teamId ?? '');
+        const xCreated = String(x.createdAt ?? '');
+        if (restrictedTeamId !== null && xTeamId !== restrictedTeamId) return false;
+        if (teamId && xTeamId !== teamId) return false;
+        if (type && x.type !== type) return false;
+        if (roundId && x.roundId !== roundId) return false;
+        if (fromIso && xCreated < fromIso) return false;
+        if (toIso && xCreated > toIso) return false;
+        return true;
       });
-      return;
-    }
 
-    const parsed = manualBonusSchema.safeParse(req.body);
-    if (!parsed.success) {
-      res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid manual bonus payload.' });
-      return;
-    }
+      const adminIds = Array.from(
+        new Set(
+          filteredTxDocs
+            .map((d) => String(d.data()?.adminUserId ?? ''))
+            .filter(Boolean),
+        ),
+      );
+      const adminSnaps = await Promise.all(
+        adminIds.map((uid) => db.collection(COLLECTIONS.users).doc(uid).get()),
+      );
+      const adminNameById = new Map<string, string>();
+      for (const as of adminSnaps) {
+        if (as.exists && as.data()) adminNameById.set(as.id, String(as.data()!.displayName ?? ''));
+      }
 
-    try {
-      const result = awardManualBonus(db, {
+      const transactions = filteredTxDocs
+        .map((d) => {
+          const x = d.data()!;
+          const tid = String(x.teamId ?? '');
+          const aid = (x.adminUserId ?? null) as string | null;
+          return {
+            id: d.id,
+            idempotencyKey: String(x.idempotencyKey ?? ''),
+            eventId: String(x.eventId ?? eventId),
+            teamId: tid,
+            teamName: teamNameById.get(tid) ?? '',
+            roundId: (x.roundId ?? null) as string | null,
+            previousBalance: Number(x.previousBalance ?? 0),
+            amount: Number(x.amount ?? 0),
+            newBalance: Number(x.newBalance ?? 0),
+            type: String(x.type ?? ''),
+            reason: String(x.reason ?? ''),
+            adminUserId: aid,
+            adminName: aid ? (adminNameById.get(aid) ?? null) : null,
+            createdAt: String(x.createdAt ?? ''),
+          };
+        })
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+
+      const rounds = roundsSnap.docs
+        .map((d) => {
+          const r = d.data()!;
+          return {
+            id: d.id,
+            roundNumber: Number(r.roundNumber ?? 0),
+            category: String(r.category ?? ''),
+            difficulty: String(r.difficulty ?? ''),
+          };
+        })
+        .sort((a, b) => a.roundNumber - b.roundNumber);
+
+      const offlineBatches = offlineSnap.docs
+        .map((d) => {
+          const b = d.data()!;
+          return {
+            id: d.id,
+            batchReference: String(b.batchReference ?? ''),
+            entries: b.entries ?? [],
+            preview: b.preview ?? [],
+            confirmedByUserId: String(b.confirmedByUserId ?? ''),
+            createdAt: String(b.createdAt ?? ''),
+          };
+        })
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+
+      res.json({
         event: access.event,
-        teamId: parsed.data.teamId,
-        amount: parsed.data.amount,
-        reason: parsed.data.reason,
-        idempotencyKey: parsed.data.idempotencyKey,
-        actorUserId: req.user!.id,
-        actorRole: access.role ?? 'EVENT_ORGANIZER',
+        canAdjustCredits,
+        canManageOffline,
+        teams,
+        rounds,
+        transactions,
+        offlineBatches,
       });
+    }),
+  );
 
-      if (result.duplicate) {
-        res.status(409).json({
-          error: 'Duplicate manual bonus blocked (idempotencyKey already committed).',
-          transactionId: result.transactionId,
+  router.post(
+    '/adjust',
+    requirePortalRole('ORGANIZER'),
+    asyncHandler(async (req: AuthenticatedRequest, res) => {
+      const eventId = String(req.params.eventId);
+      const access = await getEventAccess(db, eventId, req.user);
+      if (!access) {
+        res.status(404).json({ error: 'Event not found.' });
+        return;
+      }
+      if (!access.hasPermission('event:adjust_credits')) {
+        res.status(403).json({
+          error: 'Unauthorized: only authorized admins or the organizer can adjust official credits.',
         });
         return;
       }
 
-      hub?.broadcastEventSync(eventId, 'MANUAL_BONUS_AWARDED');
-      res.status(201).json(result);
-    } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'Manual bonus failed.' });
-    }
-  });
+      const parsed = manualCreditSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid credit adjustment.' });
+        return;
+      }
 
-  router.get('/export.csv', requireAuth, (req: AuthenticatedRequest, res) => {
-    const eventId = String(req.params.eventId);
-    const access = getEventAccess(db, eventId, req.user);
-    if (!access || !access.canView) {
-      res.status(403).json({ error: 'Access denied.' });
-      return;
-    }
+      const d = parsed.data;
+      const delta = d.direction === 'CREDIT' ? d.amount : -d.amount;
+      const txType = d.direction === 'CREDIT' ? 'MANUAL_CREDIT' : 'MANUAL_DEBIT';
 
-    const rows = queryAll<Record<string, unknown>>(
-      db,
-      `SELECT tx.id as transactionId, tx.idempotency_key as idempotencyKey, t.name as teamName,
-              tx.type, tx.previous_balance as previousBalance, tx.amount, tx.new_balance as newBalance,
-              tx.reason, u.display_name as adminName, tx.created_at as timestamp
-       FROM transactions tx
-       JOIN teams t ON t.id = tx.team_id
-       LEFT JOIN users u ON u.id = tx.admin_user_id
-       WHERE tx.event_id = ?
-       ORDER BY tx.created_at ASC`,
-      eventId,
-    );
+      try {
+        const result = await db.runTransaction(async (tx) => {
+          const teamRef = db.collection(COLLECTIONS.teams).doc(d.teamId);
+          const lockRef = db
+            .collection(COLLECTIONS.uniqueLocks)
+            .doc(`tx_idem_${encodeLockPart(d.idempotencyKey)}`);
+          const [teamSnap, lockSnap] = await Promise.all([tx.get(teamRef), tx.get(lockRef)]);
 
-    const headers = [
-      'Transaction ID',
-      'Idempotency Key',
-      'Team Name',
-      'Type',
-      'Previous Balance',
-      'Amount',
-      'New Balance',
-      'Reason',
-      'Admin',
-      'Timestamp',
-    ];
-    const lines = [
-      headers.join(','),
-      ...rows.map((r) =>
-        [
-          r.transactionId,
-          r.idempotencyKey,
-          r.teamName,
-          r.type,
-          r.previousBalance,
-          r.amount,
-          r.newBalance,
-          r.reason,
-          r.adminName ?? 'System',
-          r.timestamp,
-        ]
-          .map(csvEscape)
-          .join(','),
-      ),
-    ];
+          const preloaded: TxPreloadedCreditState = {
+            balanceByTeam:
+              teamSnap.exists && teamSnap.data()?.eventId === eventId
+                ? new Map([[d.teamId, Number(teamSnap.data()!.balance ?? 0)]])
+                : new Map(),
+            existingTxByIdemKey:
+              lockSnap.exists && lockSnap.data()?.transactionId
+                ? new Map([[d.idempotencyKey, String(lockSnap.data()!.transactionId)]])
+                : new Map(),
+          };
 
-    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
-    res.setHeader('Content-Disposition', `attachment; filename="credits-${eventId}.csv"`);
-    res.send(lines.join('\n'));
-  });
+          const applied = applyTeamCreditDeltaInTx(
+            db,
+            tx,
+            {
+              eventId,
+              teamId: d.teamId,
+              roundId: d.roundId ?? null,
+              delta,
+              type: txType,
+              reason: d.reason,
+              adminUserId: req.user!.id,
+              idempotencyKey: d.idempotencyKey,
+            },
+            preloaded,
+          );
 
-  router.post('/offline-mode', requirePortalRole('ORGANIZER'), (req: AuthenticatedRequest, res) => {
-    const eventId = String(req.params.eventId);
-    const access = getEventAccess(db, eventId, req.user);
-    if (!access || !access.hasPermission('event:manage_offline')) {
-      res.status(403).json({ error: 'Offline mode control requires organizer/admin authorization.' });
-      return;
-    }
+          if (applied.duplicate) {
+            return { duplicate: true as const, transactionId: applied.transactionId };
+          }
 
-    const parsed = toggleOfflineSchema.safeParse(req.body);
-    if (!parsed.success) {
-      res.status(400).json({ error: 'Invalid offline mode payload.' });
-      return;
-    }
+          const teamName = String(teamSnap.data()?.name ?? d.teamId);
+          logEventActivityInTx(
+            db,
+            tx,
+            eventId,
+            req.user!.id,
+            access.role ?? 'EVENT_ORGANIZER',
+            txType,
+            `Manual ${d.direction.toLowerCase()} of ${d.amount} cr for ${teamName}: "${d.reason}"`,
+          );
 
-    const now = new Date().toISOString();
-    runInTransaction(db, () => {
-      db.prepare(`UPDATE events SET offline_mode_active = ?, updated_at = ? WHERE id = ?`).run(
-        parsed.data.offlineModeActive ? 1 : 0,
-        now,
-        eventId,
+          return { ...applied, duplicate: false as const };
+        });
+
+        if (result.duplicate) {
+          res.status(409).json({
+            error: 'Duplicate transaction blocked (idempotencyKey already committed).',
+            transactionId: result.transactionId,
+          });
+          return;
+        }
+
+        await publishEventSync(db, eventId, 'MANUAL_CREDIT_ADJUSTED', hub);
+        res.status(201).json(result);
+      } catch (err) {
+        res.status(400).json({ error: err instanceof Error ? err.message : 'Credit adjustment failed.' });
+      }
+    }),
+  );
+
+  router.post(
+    '/manual-bonus',
+    requirePortalRole('ORGANIZER'),
+    asyncHandler(async (req: AuthenticatedRequest, res) => {
+      const eventId = String(req.params.eventId);
+      const access = await getEventAccess(db, eventId, req.user);
+      if (!access) {
+        res.status(404).json({ error: 'Event not found.' });
+        return;
+      }
+      if (!access.hasPermission('event:adjust_credits')) {
+        res.status(403).json({
+          error: 'Unauthorized: only the owning organizer or authorized admin can award manual bonuses.',
+        });
+        return;
+      }
+
+      const parsed = manualBonusSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid manual bonus payload.' });
+        return;
+      }
+
+      try {
+        const result = await awardManualBonus(db, {
+          event: access.event,
+          teamId: parsed.data.teamId,
+          amount: parsed.data.amount,
+          reason: parsed.data.reason,
+          idempotencyKey: parsed.data.idempotencyKey,
+          actorUserId: req.user!.id,
+          actorRole: access.role ?? 'EVENT_ORGANIZER',
+        });
+
+        if (result.duplicate) {
+          res.status(409).json({
+            error: 'Duplicate manual bonus blocked (idempotencyKey already committed).',
+            transactionId: result.transactionId,
+          });
+          return;
+        }
+
+        await publishEventSync(db, eventId, 'MANUAL_BONUS_AWARDED', hub);
+        res.status(201).json(result);
+      } catch (err) {
+        res.status(400).json({ error: err instanceof Error ? err.message : 'Manual bonus failed.' });
+      }
+    }),
+  );
+
+  router.get(
+    '/export.csv',
+    requireAuth,
+    asyncHandler(async (req: AuthenticatedRequest, res) => {
+      const eventId = String(req.params.eventId);
+      const access = await getEventAccess(db, eventId, req.user);
+      if (!access || !access.canView) {
+        res.status(403).json({ error: 'Access denied.' });
+        return;
+      }
+
+      const [teamsSnap, txSnap] = await Promise.all([
+        db.collection(COLLECTIONS.teams).where('eventId', '==', eventId).get(),
+        db.collection(COLLECTIONS.transactions).where('eventId', '==', eventId).get(),
+      ]);
+      const teamNameById = new Map(
+        teamsSnap.docs.map((d) => [d.id, String(d.data()?.name ?? '')]),
       );
 
-      if (parsed.data.offlineModeActive) {
-        const activeRounds = queryAll<{
-          id: string;
-          status: string;
-          attempt_deadline_at: string | null;
-        }>(
-          db,
-          `SELECT id, status, attempt_deadline_at FROM auction_rounds
-           WHERE event_id = ? AND status NOT IN ('ROUND_COMPLETED', 'AUCTION_COMPLETED', 'PAUSED')`,
-          eventId,
-        );
-        const nowMs = Date.now();
-        for (const r of activeRounds) {
-          const remMs = r.attempt_deadline_at
-            ? Math.max(0, new Date(r.attempt_deadline_at).getTime() - nowMs)
-            : null;
-          db.prepare(
-            `UPDATE auction_rounds
-             SET status = 'PAUSED', paused_from_status = ?, remaining_ms_on_pause = ?,
-                 attempt_started_at = NULL, attempt_deadline_at = NULL, updated_at = ?
-             WHERE id = ?`,
-          ).run(r.status, remMs, now, r.id);
-        }
-        logEventActivity(
-          db,
-          eventId,
-          req.user!.id,
-          access.role ?? 'EVENT_ORGANIZER',
-          'OFFLINE_MODE_ENABLED',
-          'Organizer activated Manual Offline Mode. Active online timers paused.',
-        );
-      } else {
-        if (
-          parsed.data.resumeEventLive &&
-          access.event.status !== 'COMPLETED' &&
-          access.event.status !== 'CANCELLED'
-        ) {
-          db.prepare(`UPDATE events SET status = 'LIVE', updated_at = ? WHERE id = ?`).run(now, eventId);
-        }
-        logEventActivity(
-          db,
-          eventId,
-          req.user!.id,
-          access.role ?? 'EVENT_ORGANIZER',
-          'OFFLINE_MODE_DISABLED',
-          'Organizer verified connection restored and exited Manual Offline Mode.',
-        );
+      const adminIds = Array.from(
+        new Set(txSnap.docs.map((d) => String(d.data()?.adminUserId ?? '')).filter(Boolean)),
+      );
+      const adminSnaps = await Promise.all(
+        adminIds.map((uid) => db.collection(COLLECTIONS.users).doc(uid).get()),
+      );
+      const adminNameById = new Map<string, string>();
+      for (const as of adminSnaps) {
+        if (as.exists && as.data()) adminNameById.set(as.id, String(as.data()!.displayName ?? ''));
       }
-    });
 
-    hub?.broadcastEventSync(eventId, 'OFFLINE_MODE_CHANGED');
-    res.json({ offlineModeActive: parsed.data.offlineModeActive });
-  });
+      const rows = txSnap.docs
+        .map((d) => {
+          const x = d.data()!;
+          const aid = (x.adminUserId ?? null) as string | null;
+          return {
+            transactionId: d.id,
+            idempotencyKey: x.idempotencyKey,
+            teamName: teamNameById.get(String(x.teamId ?? '')) ?? '',
+            type: x.type,
+            previousBalance: x.previousBalance,
+            amount: x.amount,
+            newBalance: x.newBalance,
+            reason: x.reason,
+            adminName: aid ? (adminNameById.get(aid) ?? null) : null,
+            timestamp: String(x.createdAt ?? ''),
+          };
+        })
+        .sort((a, b) => a.timestamp.localeCompare(b.timestamp));
 
-  router.post('/offline-reconcile', requirePortalRole('ORGANIZER'), (req: AuthenticatedRequest, res) => {
-    const eventId = String(req.params.eventId);
-    const access = getEventAccess(db, eventId, req.user);
-    if (
-      !access ||
-      !access.hasPermission('event:manage_offline') ||
-      !access.hasPermission('event:adjust_credits')
-    ) {
-      res.status(403).json({
-        error: 'Both offline management and credit adjustment permissions are required.',
-      });
-      return;
-    }
+      const headers = [
+        'Transaction ID',
+        'Idempotency Key',
+        'Team Name',
+        'Type',
+        'Previous Balance',
+        'Amount',
+        'New Balance',
+        'Reason',
+        'Admin',
+        'Timestamp',
+      ];
+      const lines = [
+        headers.join(','),
+        ...rows.map((r) =>
+          [
+            r.transactionId,
+            r.idempotencyKey,
+            r.teamName,
+            r.type,
+            r.previousBalance,
+            r.amount,
+            r.newBalance,
+            r.reason,
+            r.adminName ?? 'System',
+            r.timestamp,
+          ]
+            .map(csvEscape)
+            .join(','),
+        ),
+      ];
 
-    const parsed = offlineBatchSchema.safeParse(req.body);
-    if (!parsed.success) {
-      res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid offline batch.' });
-      return;
-    }
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+      res.setHeader('Content-Disposition', `attachment; filename="credits-${eventId}.csv"`);
+      res.send(lines.join('\n'));
+    }),
+  );
 
-    const { batchReference, entries, confirmCommit } = parsed.data;
-
-    for (const entry of entries) {
-      if (entry.actionType === 'OFFLINE_BID_LOSS' && entry.amount >= 0) {
-        res.status(400).json({
-          error: `Offline entry "${entry.externalSlipRef}" (OFFLINE_BID_LOSS) must use a negative deduction amount.`,
-        });
+  router.post(
+    '/offline-mode',
+    requirePortalRole('ORGANIZER'),
+    asyncHandler(async (req: AuthenticatedRequest, res) => {
+      const eventId = String(req.params.eventId);
+      const access = await getEventAccess(db, eventId, req.user);
+      if (!access || !access.hasPermission('event:manage_offline')) {
+        res.status(403).json({ error: 'Offline mode control requires organizer/admin authorization.' });
         return;
       }
+
+      const parsed = toggleOfflineSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Invalid offline mode payload.' });
+        return;
+      }
+
+      const now = new Date().toISOString();
+      await db.runTransaction(async (tx) => {
+        const eventRef = db.collection(COLLECTIONS.events).doc(eventId);
+        const roundsSnap = parsed.data.offlineModeActive
+          ? await tx.get(db.collection(COLLECTIONS.auctionRounds).where('eventId', '==', eventId))
+          : null;
+
+        tx.update(eventRef, {
+          offlineModeActive: parsed.data.offlineModeActive,
+          updatedAt: now,
+        });
+
+        if (parsed.data.offlineModeActive && roundsSnap) {
+          const nowMs = Date.now();
+          for (const rDoc of roundsSnap.docs) {
+            const r = rDoc.data();
+            if (!r) continue;
+            const st = String(r.status ?? '');
+            if (st === 'ROUND_COMPLETED' || st === 'AUCTION_COMPLETED' || st === 'PAUSED') continue;
+            const activeDeadline =
+              (r.biddingDeadlineAt as string | null) ?? (r.attemptDeadlineAt as string | null);
+            const remMs = activeDeadline
+              ? Math.max(0, new Date(activeDeadline).getTime() - nowMs)
+              : null;
+            tx.update(rDoc.ref, {
+              status: 'PAUSED',
+              pausedFromStatus: st,
+              remainingMsOnPause: remMs,
+              biddingStartedAt: null,
+              biddingDeadlineAt: null,
+              attemptStartedAt: null,
+              attemptDeadlineAt: null,
+              updatedAt: now,
+            });
+          }
+          logEventActivityInTx(
+            db,
+            tx,
+            eventId,
+            req.user!.id,
+            access.role ?? 'EVENT_ORGANIZER',
+            'OFFLINE_MODE_ENABLED',
+            'Organizer activated Manual Offline Mode. Active online timers paused.',
+          );
+        } else {
+          if (
+            parsed.data.resumeEventLive &&
+            access.event.status !== 'COMPLETED' &&
+            access.event.status !== 'CANCELLED'
+          ) {
+            tx.update(eventRef, { status: 'LIVE', updatedAt: now });
+          }
+          logEventActivityInTx(
+            db,
+            tx,
+            eventId,
+            req.user!.id,
+            access.role ?? 'EVENT_ORGANIZER',
+            'OFFLINE_MODE_DISABLED',
+            'Organizer verified connection restored and exited Manual Offline Mode.',
+          );
+        }
+      });
+
+      await publishEventSync(db, eventId, 'OFFLINE_MODE_CHANGED', hub);
+      res.json({ offlineModeActive: parsed.data.offlineModeActive });
+    }),
+  );
+
+  router.post(
+    '/offline-reconcile',
+    requirePortalRole('ORGANIZER'),
+    asyncHandler(async (req: AuthenticatedRequest, res) => {
+      const eventId = String(req.params.eventId);
+      const access = await getEventAccess(db, eventId, req.user);
       if (
-        (entry.actionType === 'OFFLINE_BID_WIN' ||
-          entry.actionType === 'OFFLINE_BONUS' ||
-          entry.actionType === 'OFFLINE_RECOVERY_WIN') &&
-        entry.amount <= 0
+        !access ||
+        !access.hasPermission('event:manage_offline') ||
+        !access.hasPermission('event:adjust_credits')
       ) {
-        res.status(400).json({
-          error: `Offline entry "${entry.externalSlipRef}" (${entry.actionType}) must use a positive credit amount.`,
+        res.status(403).json({
+          error: 'Both offline management and credit adjustment permissions are required.',
         });
         return;
       }
-    }
 
-    // Duplicate batch reference check
-    const existingBatch = queryOne<{ id: string }>(
-      db,
-      `SELECT id FROM offline_reconciliations WHERE batch_reference = ?`,
-      batchReference,
-    );
-    if (existingBatch) {
-      res.status(409).json({ error: `Offline batch "${batchReference}" has already been committed.` });
-      return;
-    }
-
-    // Check duplicate slip references across prior batches and within current batch
-    const priorBatches = queryAll<{ entries_json: string }>(
-      db,
-      `SELECT entries_json FROM offline_reconciliations WHERE event_id = ?`,
-      eventId,
-    );
-    const committedSlipRefs = new Set<string>();
-    for (const b of priorBatches) {
-      const parsedEntries = JSON.parse(b.entries_json) as Array<{ externalSlipRef: string }>;
-      for (const e of parsedEntries) {
-        committedSlipRefs.add(e.externalSlipRef.toUpperCase());
-      }
-    }
-
-    const seenInBatch = new Set<string>();
-    const duplicatesFound: string[] = [];
-    for (const entry of entries) {
-      const refUpper = entry.externalSlipRef.toUpperCase();
-      if (committedSlipRefs.has(refUpper) || seenInBatch.has(refUpper)) {
-        duplicatesFound.push(entry.externalSlipRef);
-      }
-      seenInBatch.add(refUpper);
-    }
-
-    if (duplicatesFound.length > 0) {
-      res.status(409).json({
-        error: `Duplicate offline slip reference(s) detected: ${duplicatesFound.join(', ')}`,
-        duplicatesFound,
-      });
-      return;
-    }
-
-    const teams = queryAll<{ id: string; name: string; balance: number }>(
-      db,
-      `SELECT id, name, balance FROM teams WHERE event_id = ?`,
-      eventId,
-    );
-    const teamMap = new Map(teams.map((t) => [t.id, t]));
-
-    const deltaByTeam = new Map<string, number>();
-    for (const entry of entries) {
-      if (!teamMap.has(entry.teamId)) {
-        res.status(400).json({ error: `Unknown teamId "${entry.teamId}" in offline entries.` });
+      const parsed = offlineBatchSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid offline batch.' });
         return;
       }
-      deltaByTeam.set(entry.teamId, (deltaByTeam.get(entry.teamId) ?? 0) + entry.amount);
-    }
 
-    const preview = Array.from(deltaByTeam.entries()).map(([teamId, delta]) => {
-      const t = teamMap.get(teamId)!;
-      return {
-        teamId,
-        teamName: t.name,
-        currentBalance: t.balance,
-        delta,
-        projectedBalance: t.balance + delta,
-      };
-    });
+      const { batchReference, entries, confirmCommit } = parsed.data;
 
-    const negative = preview.find((p) => p.projectedBalance < 0);
-    if (negative) {
-      res.status(400).json({
-        error: `Projected balance for ${negative.teamName} cannot be negative (${negative.projectedBalance}).`,
-        preview,
-      });
-      return;
-    }
-
-    if (!confirmCommit) {
-      res.json({ preview, duplicatesFound: [], readyToCommit: true });
-      return;
-    }
-
-    const now = new Date().toISOString();
-    const batchId = `off_${crypto.randomUUID()}`;
-
-    runInTransaction(db, () => {
       for (const entry of entries) {
-        applyTeamCreditDelta(db, {
-          eventId,
-          teamId: entry.teamId,
-          roundId: null,
-          delta: entry.amount,
-          type: 'OFFLINE_ADJUSTMENT',
-          reason: `[Offline Slip ${entry.externalSlipRef}] ${entry.actionType}: ${entry.reason}`,
-          adminUserId: req.user!.id,
-          idempotencyKey: `offline-${batchReference}-${entry.id}`,
-        });
+        if (entry.actionType === 'OFFLINE_BID_LOSS' && entry.amount >= 0) {
+          res.status(400).json({
+            error: `Offline entry "${entry.externalSlipRef}" (OFFLINE_BID_LOSS) must use a negative deduction amount.`,
+          });
+          return;
+        }
+        if (
+          (entry.actionType === 'OFFLINE_BID_WIN' ||
+            entry.actionType === 'OFFLINE_BONUS' ||
+            entry.actionType === 'OFFLINE_RECOVERY_WIN') &&
+          entry.amount <= 0
+        ) {
+          res.status(400).json({
+            error: `Offline entry "${entry.externalSlipRef}" (${entry.actionType}) must use a positive credit amount.`,
+          });
+          return;
+        }
       }
 
-      db.prepare(
-        `INSERT INTO offline_reconciliations (id, event_id, batch_reference, entries_json, preview_json, confirmed_by_user_id, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`,
-      ).run(
-        batchId,
-        eventId,
-        batchReference,
-        JSON.stringify(entries),
-        JSON.stringify(preview),
-        req.user!.id,
-        now,
-      );
+      const [priorBatchesSnap, teamsSnap] = await Promise.all([
+        db.collection(COLLECTIONS.offlineReconciliations).where('eventId', '==', eventId).get(),
+        db.collection(COLLECTIONS.teams).where('eventId', '==', eventId).get(),
+      ]);
 
-      logEventActivity(
-        db,
-        eventId,
-        req.user!.id,
-        access.role ?? 'EVENT_ORGANIZER',
-        'OFFLINE_RECONCILED',
-        `Committed verified offline batch "${batchReference}" (${entries.length} entries).`,
+      const existingBatch = priorBatchesSnap.docs.find(
+        (d) => d.data()?.batchReference === batchReference,
       );
-    });
+      if (existingBatch) {
+        res.status(409).json({
+          error: `Offline batch "${batchReference}" has already been committed.`,
+        });
+        return;
+      }
 
-    hub?.broadcastEventSync(eventId, 'OFFLINE_RECONCILED');
-    res.status(201).json({ ok: true, batchId, preview });
-  });
+      const committedSlipRefs = new Set<string>();
+      for (const bDoc of priorBatchesSnap.docs) {
+        const list = (bDoc.data()?.entries ?? []) as Array<{ externalSlipRef: string }>;
+        for (const e of list) {
+          committedSlipRefs.add(e.externalSlipRef.toUpperCase());
+        }
+      }
+
+      const seenInBatch = new Set<string>();
+      const duplicatesFound: string[] = [];
+      for (const entry of entries) {
+        const refUpper = entry.externalSlipRef.toUpperCase();
+        if (committedSlipRefs.has(refUpper) || seenInBatch.has(refUpper)) {
+          duplicatesFound.push(entry.externalSlipRef);
+        }
+        seenInBatch.add(refUpper);
+      }
+
+      if (duplicatesFound.length > 0) {
+        res.status(409).json({
+          error: `Duplicate offline slip reference(s) detected: ${duplicatesFound.join(', ')}`,
+          duplicatesFound,
+        });
+        return;
+      }
+
+      const teams = teamsSnap.docs.map((d) => ({
+        id: d.id,
+        name: String(d.data()?.name ?? ''),
+        balance: Number(d.data()?.balance ?? 0),
+      }));
+      const teamMap = new Map(teams.map((t) => [t.id, t]));
+
+      const deltaByTeam = new Map<string, number>();
+      for (const entry of entries) {
+        if (!teamMap.has(entry.teamId)) {
+          res.status(400).json({ error: `Unknown teamId "${entry.teamId}" in offline entries.` });
+          return;
+        }
+        deltaByTeam.set(entry.teamId, (deltaByTeam.get(entry.teamId) ?? 0) + entry.amount);
+      }
+
+      const preview = Array.from(deltaByTeam.entries()).map(([tid, delta]) => {
+        const t = teamMap.get(tid)!;
+        return {
+          teamId: tid,
+          teamName: t.name,
+          currentBalance: t.balance,
+          delta,
+          projectedBalance: t.balance + delta,
+        };
+      });
+
+      const negative = preview.find((p) => p.projectedBalance < 0);
+      if (negative) {
+        res.status(400).json({
+          error: `Projected balance for ${negative.teamName} cannot be negative (${negative.projectedBalance}).`,
+          preview,
+        });
+        return;
+      }
+
+      if (!confirmCommit) {
+        res.json({ preview, duplicatesFound: [], readyToCommit: true });
+        return;
+      }
+
+      const now = new Date().toISOString();
+      const batchId = `off_${crypto.randomUUID()}`;
+
+      await db.runTransaction(async (tx) => {
+        const teamIds = Array.from(new Set(entries.map((e) => e.teamId)));
+        const idemKeys = entries.map((e) => `offline-${batchReference}-${e.id}`);
+
+        const [txTeamSnaps, lockSnaps] = await Promise.all([
+          Promise.all(teamIds.map((tid) => tx.get(db.collection(COLLECTIONS.teams).doc(tid)))),
+          Promise.all(
+            idemKeys.map((k) =>
+              tx.get(
+                db.collection(COLLECTIONS.uniqueLocks).doc(`tx_idem_${encodeLockPart(k)}`),
+              ),
+            ),
+          ),
+        ]);
+
+        const balanceByTeam = new Map<string, number>();
+        for (const s of txTeamSnaps) {
+          if (s.exists && s.data()?.eventId === eventId) {
+            balanceByTeam.set(s.id, Number(s.data()!.balance ?? 0));
+          }
+        }
+        const existingTxByIdemKey = new Map<string, string>();
+        idemKeys.forEach((k, idx) => {
+          const s = lockSnaps[idx];
+          if (s?.exists && s.data()?.transactionId) {
+            existingTxByIdemKey.set(k, String(s.data()!.transactionId));
+          }
+        });
+
+        const preloaded: TxPreloadedCreditState = { balanceByTeam, existingTxByIdemKey };
+
+        for (const entry of entries) {
+          applyTeamCreditDeltaInTx(
+            db,
+            tx,
+            {
+              eventId,
+              teamId: entry.teamId,
+              roundId: null,
+              delta: entry.amount,
+              type: 'OFFLINE_ADJUSTMENT',
+              reason: `[Offline Slip ${entry.externalSlipRef}] ${entry.actionType}: ${entry.reason}`,
+              adminUserId: req.user!.id,
+              idempotencyKey: `offline-${batchReference}-${entry.id}`,
+            },
+            preloaded,
+          );
+        }
+
+        tx.set(db.collection(COLLECTIONS.offlineReconciliations).doc(batchId), {
+          id: batchId,
+          eventId,
+          batchReference,
+          entries,
+          preview,
+          confirmedByUserId: req.user!.id,
+          createdAt: now,
+        });
+
+        logEventActivityInTx(
+          db,
+          tx,
+          eventId,
+          req.user!.id,
+          access.role ?? 'EVENT_ORGANIZER',
+          'OFFLINE_RECONCILED',
+          `Committed verified offline batch "${batchReference}" (${entries.length} entries).`,
+        );
+      });
+
+      await publishEventSync(db, eventId, 'OFFLINE_RECONCILED', hub);
+      res.status(201).json({ ok: true, batchId, preview });
+    }),
+  );
 
   return router;
 }

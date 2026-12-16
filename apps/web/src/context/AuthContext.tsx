@@ -1,6 +1,7 @@
 import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
 import {
   createUserWithEmailAndPassword,
+  signInWithCustomToken,
   signInWithEmailAndPassword,
   signInWithPopup,
   signOut,
@@ -90,7 +91,17 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     void initFirebaseAnalytics();
   }, [refreshMe]);
 
-  const establishSession = async (res: { token: string; user: User }) => {
+  const establishSession = async (res: {
+    token: string;
+    user: User;
+    firebaseCustomToken?: string;
+  }) => {
+    if (res.firebaseCustomToken) {
+      const fbAuth = getFirebaseAuth();
+      if (fbAuth && !fbAuth.currentUser) {
+        await signInWithCustomToken(fbAuth, res.firebaseCustomToken).catch(() => {});
+      }
+    }
     setAuthToken(res.token);
     setUser(res.user);
     setTheme(res.user.preferredTheme);
@@ -132,7 +143,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           import.meta.env.DEV &&
           (fbCode === 'auth/operation-not-allowed' || normalizedEmail === 'creator@auctionhub.io')
         ) {
-          const res = await apiRequest<{ token: string; user: User }>('/api/auth/login', {
+          const res = await apiRequest<{
+        token: string;
+        user: User;
+        firebaseCustomToken?: string;
+      }>('/api/auth/login', {
             method: 'POST',
             body: JSON.stringify({ email: normalizedEmail, password, expectedPortal }),
           });
@@ -150,7 +165,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }
 
     try {
-      const res = await apiRequest<{ token: string; user: User }>('/api/auth/login', {
+      const res = await apiRequest<{
+        token: string;
+        user: User;
+        firebaseCustomToken?: string;
+      }>('/api/auth/login', {
         method: 'POST',
         body: JSON.stringify({ email: normalizedEmail, password, expectedPortal }),
       });
@@ -221,7 +240,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       }
     }
 
-    const res = await apiRequest<{ token: string; user: User }>('/api/auth/signup', {
+    const res = await apiRequest<{
+      token: string;
+      user: User;
+      firebaseCustomToken?: string;
+    }>('/api/auth/signup', {
       method: 'POST',
       body: JSON.stringify(input),
     });

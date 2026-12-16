@@ -4,6 +4,7 @@ import { motion } from 'framer-motion';
 import { AlertTriangle, ArrowDown, ArrowUp, Crown, Medal, RefreshCw, Search, Trophy } from 'lucide-react';
 import type { LeaderboardEntry } from '@auction-hub/shared';
 import { apiRequest } from '../lib/api';
+import { subscribeToEventSync } from '../lib/eventSync';
 import { getPortalHome, getPortalPrefix } from '../lib/portal';
 import { useAuth } from '../context/AuthContext';
 import { AppShell } from '../components/layout/AppShell';
@@ -44,10 +45,15 @@ export function LiveLeaderboardPage() {
   useEffect(() => {
     void load();
     if (!eventId) return;
-    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const ws = new WebSocket(`${protocol}//${window.location.host}/ws?eventId=${eventId}`);
-    ws.onmessage = () => void load();
-    return () => ws.close();
+    const timer = window.setInterval(() => void load(), 8000);
+    const unsubscribe = subscribeToEventSync({
+      eventId,
+      onSync: () => void load(),
+    });
+    return () => {
+      window.clearInterval(timer);
+      unsubscribe();
+    };
   }, [eventId, load]);
 
   if (loadError && !data) {

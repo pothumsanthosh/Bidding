@@ -11,6 +11,26 @@ export interface VerifiedFirebaseClaims {
 }
 
 export type FirebaseTokenVerifier = (idToken: string) => Promise<VerifiedFirebaseClaims>;
+export type FirebaseCustomTokenCreator = (
+  uid: string,
+  claims?: Record<string, unknown>,
+) => Promise<string | null>;
+
+export function createFirebaseCustomTokenCreator(
+  options: FirebaseAdminVerifierOptions = {},
+): FirebaseCustomTokenCreator {
+  return async (uid: string, claims?: Record<string, unknown>) => {
+    try {
+      const { app, hasExplicitCredential } = getOrInitFirebaseAdminApp(options);
+      if (!hasExplicitCredential && !process.env.K_SERVICE && !process.env.FUNCTION_TARGET) {
+        return null;
+      }
+      return await getAuth(app).createCustomToken(uid, claims);
+    } catch {
+      return null;
+    }
+  };
+}
 
 export interface FirebaseAdminVerifierOptions {
   projectId?: string;

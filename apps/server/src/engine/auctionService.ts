@@ -1,5 +1,4 @@
 import crypto from 'node:crypto';
-import type { DatabaseSync } from 'node:sqlite';
 import {
   checkRecoveryEligibility,
   getEligibleBonusTeamIds,
@@ -12,8 +11,13 @@ import {
   type RankedBidder,
   type RoundStatus,
 } from '@auction-hub/shared';
-import { queryAll, queryOne, runInTransaction } from '../db/schema.js';
-import { logEventActivity } from '../routes/events.js';
+import {
+  COLLECTIONS,
+  encodeLockPart,
+  type FirestoreDb,
+  type FirestoreTransaction,
+} from '../db/firestoreTypes.js';
+import { logEventActivityInTx } from '../routes/events.js';
 
 export class DeadlineExpiredError extends Error {
   constructor(message: string) {
@@ -28,136 +32,170 @@ function assertEventAllowsAuctionOps(event: EventRecord) {
   }
 }
 
-interface DbRoundRow {
-  id: string;
-  event_id: string;
-  round_number: number;
-  category: string;
-  difficulty: string;
-  question_id: string | null;
-  opening_bid: number;
-  bid_increment: number;
-  reward_multiplier: number;
-  answer_time_seconds: number;
-  bidding_time_seconds?: number;
-  max_answer_attempts: number;
-  status: RoundStatus;
-  ranked_bidders_json: string;
-  active_attempt_index: number;
-  bidding_started_at?: string | null;
-  bidding_deadline_at?: string | null;
-  attempt_started_at: string | null;
-  attempt_deadline_at: string | null;
-  paused_from_status: RoundStatus | null;
-  remaining_ms_on_pause: number | null;
-  answer_revealed?: number;
-  winning_team_id: string | null;
-  outcome_summary: string | null;
-  bonuses_distributed: number;
-  created_at: string;
-  updated_at: string;
-}
+export function mapRoundDoc(doc: Record<string, unknown>, idFallback?: string): AuctionRound {
+  const rawRanked = doc.rankedBidders ?? doc.ranked_bidders_json;
+  const rankedBidders = (
+    Array.isArray(rawRanked)
+      ? rawRanked
+      : typeof rawRanked === 'string' && rawRanked
+        ? JSON.parse(rawRanked)
+        : []
+  ) as RankedBidder[];
 
-export function mapRoundRow(row: DbRoundRow): AuctionRound {
   return {
-    id: row.id,
-    eventId: row.event_id,
-    roundNumber: row.round_number,
-    category: row.category,
-    difficulty: row.difficulty,
-    questionId: row.question_id,
-    openingBid: row.opening_bid,
-    bidIncrement: row.bid_increment,
-    rewardMultiplier: row.reward_multiplier,
-    answerTimeSeconds: row.answer_time_seconds,
-    biddingTimeSeconds: row.bidding_time_seconds ?? 45,
-    maxAnswerAttempts: row.max_answer_attempts,
-    status: row.status,
-    rankedBidders: JSON.parse(row.ranked_bidders_json || '[]') as RankedBidder[],
-    activeAttemptIndex: row.active_attempt_index,
-    biddingStartedAt: row.bidding_started_at ?? null,
-    biddingDeadlineAt: row.bidding_deadline_at ?? null,
-    attemptStartedAt: row.attempt_started_at,
-    attemptDeadlineAt: row.attempt_deadline_at,
-    pausedFromStatus: row.paused_from_status ?? null,
-    remainingMsOnPause: row.remaining_ms_on_pause ?? null,
-    answerRevealed: Boolean(row.answer_revealed),
-    winningTeamId: row.winning_team_id,
-    outcomeSummary: row.outcome_summary,
-    bonusesDistributed: Boolean(row.bonuses_distributed),
-    createdAt: row.created_at,
-    updatedAt: row.updated_at,
+    id: String(doc.id ?? idFallback ?? ''),
+    eventId: String(doc.eventId ?? doc.event_id ?? ''),
+    roundNumber: Number(doc.roundNumber ?? doc.round_number ?? 0),
+    category: String(doc.category ?? ''),
+    difficulty: String(doc.difficulty ?? ''),
+    questionId: (doc.questionId ?? doc.question_id ?? null) as string | null,
+    openingBid: Number(doc.openingBid ?? doc.opening_bid ?? 0),
+    bidIncrement: Number(doc.bidIncrement ?? doc.bid_increment ?? 0),
+    rewardMultiplier: Number(doc.rewardMultiplier ?? doc.reward_multiplier ?? 1),
+    answerTimeSeconds: Number(doc.answerTimeSeconds ?? doc.answer_time_seconds ?? 30),
+    biddingTimeSeconds: Number(doc.biddingTimeSeconds ?? doc.bidding_time_seconds ?? 45),
+    maxAnswerAttempts: Number(doc.maxAnswerAttempts ?? doc.max_answer_attempts ?? 2),
+    status: String(doc.status ?? 'BIDDING_OPEN') as RoundStatus,
+    rankedBidders,
+    activeAttemptIndex: Number(doc.activeAttemptIndex ?? doc.active_attempt_index ?? 0),
+    biddingStartedAt: (doc.biddingStartedAt ?? doc.bidding_started_at ?? null) as string | null,
+    biddingDeadlineAt: (doc.biddingDeadlineAt ?? doc.bidding_deadline_at ?? null) as string | null,
+    attemptStartedAt: (doc.attemptStartedAt ?? doc.attempt_started_at ?? null) as string | null,
+    attemptDeadlineAt: (doc.attemptDeadlineAt ?? doc.attempt_deadline_at ?? null) as string | null,
+    pausedFromStatus: (doc.pausedFromStatus ?? doc.paused_from_status ?? null) as RoundStatus | null,
+    remainingMsOnPause:
+      doc.remainingMsOnPause !== undefined
+        ? (doc.remainingMsOnPause as number | null)
+        : ((doc.remaining_ms_on_pause ?? null) as number | null),
+    answerRevealed: Boolean(doc.answerRevealed ?? doc.answer_revealed),
+    winningTeamId: (doc.winningTeamId ?? doc.winning_team_id ?? null) as string | null,
+    outcomeSummary: (doc.outcomeSummary ?? doc.outcome_summary ?? null) as string | null,
+    bonusesDistributed: Boolean(doc.bonusesDistributed ?? doc.bonuses_distributed),
+    createdAt: String(doc.createdAt ?? doc.created_at ?? ''),
+    updatedAt: String(doc.updatedAt ?? doc.updated_at ?? ''),
   };
 }
 
-export function applyTeamCreditDelta(
-  db: DatabaseSync,
-  params: {
-    eventId: string;
-    teamId: string;
-    roundId: string | null;
-    delta: number;
-    type: string;
-    reason: string;
-    adminUserId: string | null;
-    idempotencyKey: string;
-  },
-) {
-  const existingTx = queryOne<{ id: string }>(
-    db,
-    `SELECT id FROM transactions WHERE idempotency_key = ?`,
-    params.idempotencyKey,
-  );
-  if (existingTx) {
-    return { duplicate: true, transactionId: existingTx.id };
+export const mapRoundRow = mapRoundDoc;
+
+export interface CreditDeltaInput {
+  eventId: string;
+  teamId: string;
+  roundId: string | null;
+  delta: number;
+  type: string;
+  reason: string;
+  adminUserId: string | null;
+  idempotencyKey: string;
+}
+
+export interface TxPreloadedCreditState {
+  balanceByTeam: Map<string, number>;
+  existingTxByIdemKey: Map<string, string>;
+}
+
+/**
+ * Pure write-phase credit mutator for use inside an active Firestore transaction
+ * after all idempotency locks and team docs have been pre-read into `preloaded`.
+ */
+export function applyTeamCreditDeltaInTx(
+  db: FirestoreDb,
+  tx: FirestoreTransaction,
+  params: CreditDeltaInput,
+  preloaded: TxPreloadedCreditState,
+): {
+  duplicate: boolean;
+  transactionId: string;
+  previousBalance?: number;
+  newBalance?: number;
+} {
+  const existingId = preloaded.existingTxByIdemKey.get(params.idempotencyKey);
+  if (existingId) {
+    return { duplicate: true, transactionId: existingId };
   }
 
-  const team = queryOne<{ id: string; balance: number }>(
-    db,
-    `SELECT id, balance FROM teams WHERE id = ? AND event_id = ?`,
-    params.teamId,
-    params.eventId,
-  );
-  if (!team) {
+  const currentBalance = preloaded.balanceByTeam.get(params.teamId);
+  if (currentBalance === undefined) {
     throw new Error('Team not found in this event.');
   }
 
-  const nextBalance = team.balance + params.delta;
+  const nextBalance = currentBalance + params.delta;
   if (nextBalance < 0) {
     throw new Error(
-      `Insufficient balance for deduction: current ${team.balance}, delta ${params.delta}.`,
+      `Insufficient balance for deduction: current ${currentBalance}, delta ${params.delta}.`,
     );
   }
 
   const txId = `tx_${crypto.randomUUID()}`;
   const now = new Date().toISOString();
 
-  db.prepare(`UPDATE teams SET balance = ? WHERE id = ?`).run(nextBalance, team.id);
-  db.prepare(
-    `INSERT INTO transactions (
-      id, idempotency_key, event_id, team_id, round_id, previous_balance,
-      amount, new_balance, type, reason, admin_user_id, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-  ).run(
-    txId,
-    params.idempotencyKey,
-    params.eventId,
-    team.id,
-    params.roundId,
-    team.balance,
-    params.delta,
-    nextBalance,
-    params.type,
-    params.reason,
-    params.adminUserId,
-    now,
-  );
+  preloaded.balanceByTeam.set(params.teamId, nextBalance);
+  preloaded.existingTxByIdemKey.set(params.idempotencyKey, txId);
 
-  return { duplicate: false, transactionId: txId, previousBalance: team.balance, newBalance: nextBalance };
+  const lockRef = db
+    .collection(COLLECTIONS.uniqueLocks)
+    .doc(`tx_idem_${encodeLockPart(params.idempotencyKey)}`);
+  tx.set(lockRef, {
+    transactionId: txId,
+    idempotencyKey: params.idempotencyKey,
+    eventId: params.eventId,
+    createdAt: now,
+  });
+
+  tx.update(db.collection(COLLECTIONS.teams).doc(params.teamId), {
+    balance: nextBalance,
+  });
+
+  tx.set(db.collection(COLLECTIONS.transactions).doc(txId), {
+    id: txId,
+    idempotencyKey: params.idempotencyKey,
+    eventId: params.eventId,
+    teamId: params.teamId,
+    roundId: params.roundId,
+    previousBalance: currentBalance,
+    amount: params.delta,
+    newBalance: nextBalance,
+    type: params.type,
+    reason: params.reason,
+    adminUserId: params.adminUserId,
+    createdAt: now,
+  });
+
+  return {
+    duplicate: false,
+    transactionId: txId,
+    previousBalance: currentBalance,
+    newBalance: nextBalance,
+  };
 }
 
-export function awardManualBonus(
-  db: DatabaseSync,
+export async function applyTeamCreditDelta(db: FirestoreDb, params: CreditDeltaInput) {
+  return db.runTransaction(async (tx) => {
+    const lockRef = db
+      .collection(COLLECTIONS.uniqueLocks)
+      .doc(`tx_idem_${encodeLockPart(params.idempotencyKey)}`);
+    const teamRef = db.collection(COLLECTIONS.teams).doc(params.teamId);
+    const [lockSnap, teamSnap] = await Promise.all([tx.get(lockRef), tx.get(teamRef)]);
+
+    const existingTxByIdemKey = new Map<string, string>();
+    if (lockSnap.exists && lockSnap.data()?.transactionId) {
+      existingTxByIdemKey.set(params.idempotencyKey, String(lockSnap.data()!.transactionId));
+    }
+
+    const balanceByTeam = new Map<string, number>();
+    if (teamSnap.exists && teamSnap.data()?.eventId === params.eventId) {
+      balanceByTeam.set(params.teamId, Number(teamSnap.data()!.balance ?? 0));
+    }
+
+    return applyTeamCreditDeltaInTx(db, tx, params, {
+      balanceByTeam,
+      existingTxByIdemKey,
+    });
+  });
+}
+
+export async function awardManualBonus(
+  db: FirestoreDb,
   params: {
     event: EventRecord;
     teamId: string;
@@ -180,46 +218,60 @@ export function awardManualBonus(
     throw new Error('Valid idempotency reference is required.');
   }
 
-  return runInTransaction(db, () => {
-    const team = queryOne<{ id: string; name: string }>(
-      db,
-      `SELECT id, name FROM teams WHERE id = ? AND event_id = ?`,
-      teamId,
-      event.id,
-    );
-    if (!team) {
+  return db.runTransaction(async (tx) => {
+    const teamRef = db.collection(COLLECTIONS.teams).doc(teamId);
+    const lockRef = db
+      .collection(COLLECTIONS.uniqueLocks)
+      .doc(`tx_idem_${encodeLockPart(idempotencyKey)}`);
+
+    const [teamSnap, lockSnap] = await Promise.all([tx.get(teamRef), tx.get(lockRef)]);
+    if (!teamSnap.exists || teamSnap.data()?.eventId !== event.id) {
       throw new Error('Selected team does not belong to this event.');
     }
 
-    const applied = applyTeamCreditDelta(db, {
-      eventId: event.id,
-      teamId: team.id,
-      roundId: null,
-      delta: amount,
-      type: 'MANUAL_BONUS',
-      reason: trimmedReason,
-      adminUserId: actorUserId,
-      idempotencyKey,
-    });
+    const teamName = String(teamSnap.data()!.name ?? '');
+    const preloaded: TxPreloadedCreditState = {
+      balanceByTeam: new Map([[teamId, Number(teamSnap.data()!.balance ?? 0)]]),
+      existingTxByIdemKey: lockSnap.exists && lockSnap.data()?.transactionId
+        ? new Map([[idempotencyKey, String(lockSnap.data()!.transactionId)]])
+        : new Map(),
+    };
+
+    const applied = applyTeamCreditDeltaInTx(
+      db,
+      tx,
+      {
+        eventId: event.id,
+        teamId,
+        roundId: null,
+        delta: amount,
+        type: 'MANUAL_BONUS',
+        reason: trimmedReason,
+        adminUserId: actorUserId,
+        idempotencyKey,
+      },
+      preloaded,
+    );
 
     if (applied.duplicate) {
       return { duplicate: true as const, transactionId: applied.transactionId };
     }
 
-    logEventActivity(
+    logEventActivityInTx(
       db,
+      tx,
       event.id,
       actorUserId,
       actorRole,
       'MANUAL_BONUS',
-      `Awarded +${amount.toLocaleString()} manual bonus credits to ${team.name}: "${trimmedReason}".`,
+      `Awarded +${amount.toLocaleString()} manual bonus credits to ${teamName}: "${trimmedReason}".`,
     );
 
     return {
       duplicate: false as const,
       transactionId: applied.transactionId,
-      teamId: team.id,
-      teamName: team.name,
+      teamId,
+      teamName,
       amount,
       previousBalance: applied.previousBalance!,
       newBalance: applied.newBalance!,
@@ -229,8 +281,8 @@ export function awardManualBonus(
   });
 }
 
-export function startAuctionRound(
-  db: DatabaseSync,
+export async function startAuctionRound(
+  db: FirestoreDb,
   params: {
     event: EventRecord;
     category: string;
@@ -243,7 +295,7 @@ export function startAuctionRound(
     actorUserId: string;
     actorRole: string;
   },
-): AuctionRound {
+): Promise<AuctionRound> {
   const {
     event,
     category,
@@ -256,6 +308,7 @@ export function startAuctionRound(
     actorUserId,
     actorRole,
   } = params;
+
   assertEventAllowsAuctionOps(event);
   if (event.status === 'PAUSED') {
     throw new Error('Event is paused; resume the event before opening a new round.');
@@ -283,79 +336,78 @@ export function startAuctionRound(
     }
   }
 
-  const activeUnfinished = queryOne<{ id: string; status: string }>(
-    db,
-    `SELECT id, status FROM auction_rounds WHERE event_id = ? AND status != 'ROUND_COMPLETED'`,
-    event.id,
-  );
-  if (activeUnfinished) {
-    throw new Error('Finish and complete the current round before opening a new round.');
-  }
-
   if (selectionMode === 'MANUAL' && !questionId) {
     throw new Error('Please choose a specific question for Manual Selection, or switch to Auto-pick.');
   }
 
-  return runInTransaction(db, () => {
+  return db.runTransaction(async (tx) => {
+    const eventRef = db.collection(COLLECTIONS.events).doc(event.id);
+    const [eventSnap, roundsSnap, questionsSnap] = await Promise.all([
+      tx.get(eventRef),
+      tx.get(db.collection(COLLECTIONS.auctionRounds).where('eventId', '==', event.id)),
+      tx.get(db.collection(COLLECTIONS.questions).where('eventId', '==', event.id)),
+    ]);
+
+    const liveEventData = eventSnap.data();
+    if (!eventSnap.exists || !liveEventData) {
+      throw new Error('Event not found.');
+    }
+    if (liveEventData.status === 'COMPLETED' || liveEventData.status === 'CANCELLED') {
+      throw new Error(`Event is ${liveEventData.status}; auction operations are locked.`);
+    }
+
+    const activeUnfinished = roundsSnap.docs.find((d) => d.data()?.status !== 'ROUND_COMPLETED');
+    if (activeUnfinished) {
+      throw new Error('Finish and complete the current round before opening a new round.');
+    }
+
     let selectedQuestionId: string | null = questionId ?? null;
     let effectiveCategory = category;
+
     if (selectedQuestionId) {
-      const q = queryOne<{
-        id: string;
-        category: string;
-        difficulty: string;
-        used_in_round_id: string | null;
-        skipped_at: string | null;
-        is_recovery_pool: number;
-      }>(
-        db,
-        `SELECT id, category, difficulty, used_in_round_id, skipped_at, is_recovery_pool FROM questions WHERE id = ? AND event_id = ?`,
-        selectedQuestionId,
-        event.id,
-      );
-      if (!q) throw new Error('Selected question not found in this event.');
-      if (q.is_recovery_pool === 1) {
+      const qDoc = questionsSnap.docs.find((d) => d.id === selectedQuestionId);
+      const q = qDoc?.data();
+      if (!qDoc || !q) {
+        throw new Error('Selected question not found in this event.');
+      }
+      if (q.isRecoveryPool) {
         throw new Error('Recovery pool questions cannot be selected for main auction rounds.');
       }
-      if (q.difficulty.toUpperCase() !== level.key.toUpperCase()) {
+      if (String(q.difficulty ?? '').toUpperCase() !== level.key.toUpperCase()) {
         throw new Error(
           `Selected question belongs to ${q.difficulty} difficulty and cannot be used in ${level.key}.`,
         );
       }
-      if (q.used_in_round_id && !authorizeReuse) {
-        throw new Error('Selected question was already used in another round. Reuse is blocked unless explicitly authorized.');
+      if (q.usedInRoundId && !authorizeReuse) {
+        throw new Error(
+          'Selected question was already used in another round. Reuse is blocked unless explicitly authorized.',
+        );
       }
-      if (q.skipped_at && !authorizeReuse) {
+      if (q.skippedAt && !authorizeReuse) {
         throw new Error('Selected question was skipped. Restore it or choose an unused question.');
       }
       if (effectiveCategory.toUpperCase() === 'ALL') {
-        effectiveCategory = q.category;
+        effectiveCategory = String(q.category ?? category);
       }
     } else {
       const isAllCategories = category.trim().toUpperCase() === 'ALL';
-      const autoQ = isAllCategories
-        ? queryOne<{ id: string; category: string }>(
-            db,
-            `SELECT id, category FROM questions
-             WHERE event_id = ? AND UPPER(difficulty) = UPPER(?)
-               AND used_in_round_id IS NULL AND skipped_at IS NULL AND is_recovery_pool = 0
-             ORDER BY created_at ASC LIMIT 1`,
-            event.id,
-            level.key,
-          )
-        : queryOne<{ id: string; category: string }>(
-            db,
-            `SELECT id, category FROM questions
-             WHERE event_id = ? AND LOWER(category) = LOWER(?) AND UPPER(difficulty) = UPPER(?)
-               AND used_in_round_id IS NULL AND skipped_at IS NULL AND is_recovery_pool = 0
-             ORDER BY created_at ASC LIMIT 1`,
-            event.id,
-            category,
-            level.key,
-          );
+      const matching = questionsSnap.docs
+        .map((d) => ({ id: d.id, data: d.data()! }))
+        .filter(({ data: q }) => {
+          if (q.isRecoveryPool) return false;
+          if (q.usedInRoundId || q.skippedAt) return false;
+          if (String(q.difficulty ?? '').toUpperCase() !== level.key.toUpperCase()) return false;
+          if (!isAllCategories && String(q.category ?? '').toLowerCase() !== category.trim().toLowerCase()) {
+            return false;
+          }
+          return true;
+        })
+        .sort((a, b) => String(a.data.createdAt ?? '').localeCompare(String(b.data.createdAt ?? '')));
+
+      const autoQ = matching[0];
       selectedQuestionId = autoQ?.id ?? null;
       if (autoQ) {
-        effectiveCategory = autoQ.category;
+        effectiveCategory = String(autoQ.data.category ?? category);
       } else if (selectionMode === 'AUTO') {
         throw new Error(
           isAllCategories
@@ -365,12 +417,10 @@ export function startAuctionRound(
       }
     }
 
-    const maxRound =
-      queryOne<{ maxNum: number | null }>(
-        db,
-        `SELECT MAX(round_number) as maxNum FROM auction_rounds WHERE event_id = ?`,
-        event.id,
-      )?.maxNum ?? 0;
+    const maxRound = roundsSnap.docs.reduce(
+      (max, d) => Math.max(max, Number(d.data()?.roundNumber ?? 0)),
+      0,
+    );
     const roundNumber = maxRound + 1;
     const roundId = `rnd_${crypto.randomUUID()}`;
     const nowDate = new Date();
@@ -383,44 +433,48 @@ export function startAuctionRound(
       nowDate.getTime() + effectiveBiddingSeconds * 1000,
     ).toISOString();
 
-    db.prepare(
-      `INSERT INTO auction_rounds (
-        id, event_id, round_number, category, difficulty, question_id,
-        opening_bid, bid_increment, reward_multiplier, answer_time_seconds, bidding_time_seconds,
-        max_answer_attempts, status, ranked_bidders_json, active_attempt_index,
-        bidding_started_at, bidding_deadline_at,
-        answer_revealed, bonuses_distributed, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'BIDDING_OPEN', '[]', 0, ?, ?, 0, 0, ?, ?)`,
-    ).run(
-      roundId,
-      event.id,
+    const roundDoc: Record<string, unknown> = {
+      id: roundId,
+      eventId: event.id,
       roundNumber,
-      effectiveCategory,
-      level.key,
-      selectedQuestionId,
-      level.openingBid,
-      event.config.bidMultiple || level.bidIncrement,
-      level.rewardMultiplier,
-      level.answerTimeSeconds,
-      effectiveBiddingSeconds,
-      event.config.maxAnswerOpportunities,
-      now,
+      category: effectiveCategory,
+      difficulty: level.key,
+      questionId: selectedQuestionId,
+      openingBid: level.openingBid,
+      bidIncrement: event.config.bidMultiple || level.bidIncrement,
+      rewardMultiplier: level.rewardMultiplier,
+      answerTimeSeconds: level.answerTimeSeconds,
+      biddingTimeSeconds: effectiveBiddingSeconds,
+      maxAnswerAttempts: event.config.maxAnswerOpportunities,
+      status: 'BIDDING_OPEN',
+      rankedBidders: [],
+      activeAttemptIndex: 0,
+      biddingStartedAt: now,
       biddingDeadlineAt,
-      now,
-      now,
-    );
+      attemptStartedAt: null,
+      attemptDeadlineAt: null,
+      pausedFromStatus: null,
+      remainingMsOnPause: null,
+      answerRevealed: false,
+      winningTeamId: null,
+      outcomeSummary: null,
+      bonusesDistributed: false,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    tx.set(db.collection(COLLECTIONS.auctionRounds).doc(roundId), roundDoc);
 
     if (selectedQuestionId) {
-      db.prepare(
-        `UPDATE questions SET used_in_round_id = ?, skipped_at = NULL, skipped_in_stage = NULL WHERE id = ?`,
-      ).run(roundId, selectedQuestionId);
+      tx.update(db.collection(COLLECTIONS.questions).doc(selectedQuestionId), {
+        usedInRoundId: roundId,
+        skippedAt: null,
+        skippedInStage: null,
+      });
     }
 
-    if (event.status !== 'LIVE') {
-      db.prepare(`UPDATE events SET status = 'LIVE', updated_at = ? WHERE id = ?`).run(
-        now,
-        event.id,
-      );
+    if (liveEventData.status !== 'LIVE') {
+      tx.update(eventRef, { status: 'LIVE', updatedAt: now });
     }
 
     const modeTag =
@@ -430,8 +484,9 @@ export function startAuctionRound(
           ? ' [Auto-pick]'
           : ' [Verbal/Open]';
 
-    logEventActivity(
+    logEventActivityInTx(
       db,
+      tx,
       event.id,
       actorUserId,
       actorRole,
@@ -439,13 +494,12 @@ export function startAuctionRound(
       `Auction #${roundNumber} opened for blind bidding (${effectiveCategory} • ${level.label})${modeTag}.`,
     );
 
-    const created = queryOne<DbRoundRow>(db, `SELECT * FROM auction_rounds WHERE id = ?`, roundId)!;
-    return mapRoundRow(created);
+    return mapRoundDoc(roundDoc, roundId);
   });
 }
 
-export function submitTeamBid(
-  db: DatabaseSync,
+export async function submitTeamBid(
+  db: FirestoreDb,
   params: {
     event: EventRecord;
     roundId: string;
@@ -461,47 +515,52 @@ export function submitTeamBid(
     throw new Error('Online bidding is only accepted while the event is LIVE and online.');
   }
 
-  return runInTransaction(db, () => {
-    const roundRow = queryOne<DbRoundRow>(
-      db,
-      `SELECT * FROM auction_rounds WHERE id = ? AND event_id = ?`,
-      roundId,
-      event.id,
-    );
-    if (!roundRow) throw new Error('Round not found.');
+  return db.runTransaction(async (tx) => {
+    const roundRef = db.collection(COLLECTIONS.auctionRounds).doc(roundId);
+    const teamRef = db.collection(COLLECTIONS.teams).doc(teamId);
+    const deterministicBidId = `${roundId}_${teamId}`;
+    const bidRef = db.collection(COLLECTIONS.bids).doc(deterministicBidId);
+
+    const [roundSnap, teamSnap, bidSnap, legacyBidsSnap] = await Promise.all([
+      tx.get(roundRef),
+      tx.get(teamRef),
+      tx.get(bidRef),
+      tx.get(db.collection(COLLECTIONS.bids).where('roundId', '==', roundId)),
+    ]);
+
+    const roundRow = roundSnap.data();
+    if (!roundSnap.exists || !roundRow || roundRow.eventId !== event.id) {
+      throw new Error('Round not found.');
+    }
     if (roundRow.status !== 'BIDDING_OPEN') {
       throw new Error('Bidding is not currently open for this round.');
     }
     if (
-      roundRow.bidding_deadline_at &&
-      Date.now() > new Date(roundRow.bidding_deadline_at).getTime()
+      typeof roundRow.biddingDeadlineAt === 'string' &&
+      Date.now() > new Date(roundRow.biddingDeadlineAt).getTime()
     ) {
       throw new DeadlineExpiredError('Bidding countdown expired; bids are now locked.');
     }
 
-    const team = queryOne<{ id: string; name: string; balance: number; status: string }>(
-      db,
-      `SELECT id, name, balance, status FROM teams WHERE id = ? AND event_id = ?`,
-      teamId,
-      event.id,
-    );
-    if (!team || team.status !== 'ACTIVE') {
+    const team = teamSnap.data();
+    if (!teamSnap.exists || !team || team.eventId !== event.id || team.status !== 'ACTIVE') {
       throw new Error('Team is not active in this event.');
     }
 
-    const level = event.config.levels.find((l) => l.key === roundRow.difficulty) ?? {
-      key: roundRow.difficulty,
-      label: roundRow.difficulty,
-      openingBid: roundRow.opening_bid,
-      bidIncrement: roundRow.bid_increment,
-      rewardMultiplier: roundRow.reward_multiplier,
-      answerTimeSeconds: roundRow.answer_time_seconds,
+    const round = mapRoundDoc(roundRow, roundId);
+    const level = event.config.levels.find((l) => l.key === round.difficulty) ?? {
+      key: round.difficulty,
+      label: round.difficulty,
+      openingBid: round.openingBid,
+      bidIncrement: round.bidIncrement,
+      rewardMultiplier: round.rewardMultiplier,
+      answerTimeSeconds: round.answerTimeSeconds,
     };
 
     const check = validateBid({
       amount,
       isPass,
-      teamBalance: team.balance,
+      teamBalance: Number(team.balance ?? 0),
       level,
       config: event.config,
     });
@@ -510,224 +569,254 @@ export function submitTeamBid(
     }
 
     const now = new Date().toISOString();
-    const existing = queryOne<{ id: string }>(
-      db,
-      `SELECT id FROM bids WHERE round_id = ? AND team_id = ?`,
-      roundId,
-      teamId,
-    );
-
+    const existingBidDoc = bidSnap.exists
+      ? bidSnap
+      : legacyBidsSnap.docs.find((d) => d.data()?.teamId === teamId);
     const status = isPass ? 'PASSED' : 'SUBMITTED';
-    const bidId = existing?.id ?? `bid_${crypto.randomUUID()}`;
+    const bidId = existingBidDoc?.id ?? deterministicBidId;
+    const effectiveBidRef = existingBidDoc?.ref ?? bidRef;
 
-    if (existing) {
-      db.prepare(
-        `UPDATE bids SET submitted_by_user_id = ?, amount = ?, is_pass = ?, status = ?, updated_at = ? WHERE id = ?`,
-      ).run(userId, isPass ? 0 : amount, isPass ? 1 : 0, status, now, existing.id);
+    if (existingBidDoc) {
+      tx.update(effectiveBidRef, {
+        submittedByUserId: userId,
+        amount: isPass ? 0 : amount,
+        isPass,
+        status,
+        updatedAt: now,
+      });
     } else {
-      db.prepare(
-        `INSERT INTO bids (id, event_id, round_id, team_id, submitted_by_user_id, amount, is_pass, status, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      ).run(
-        bidId,
-        event.id,
+      tx.set(effectiveBidRef, {
+        id: bidId,
+        eventId: event.id,
         roundId,
         teamId,
-        userId,
-        isPass ? 0 : amount,
-        isPass ? 1 : 0,
+        submittedByUserId: userId,
+        amount: isPass ? 0 : amount,
+        isPass,
         status,
-        now,
-        now,
-      );
+        rank: null,
+        createdAt: now,
+        updatedAt: now,
+      });
     }
 
-    logEventActivity(
+    logEventActivityInTx(
       db,
+      tx,
       event.id,
       userId,
       'TEAM_LEAD',
       'BID_SUBMITTED',
-      `${team.name} submitted a sealed ${isPass ? 'PASS' : 'bid'} for Round #${roundRow.round_number}.`,
+      `${String(team.name)} submitted a sealed ${isPass ? 'PASS' : 'bid'} for Round #${round.roundNumber}.`,
     );
 
     return { bidId, status, isPass, amount: isPass ? 0 : amount };
   });
 }
 
-export function lockRoundBids(
-  db: DatabaseSync,
+export async function lockRoundBids(
+  db: FirestoreDb,
   event: EventRecord,
   roundId: string,
   actorUserId: string,
   actorRole: string,
   isAutoLock = false,
-): AuctionRound {
+): Promise<AuctionRound> {
   assertEventAllowsAuctionOps(event);
-  return runInTransaction(db, () => {
-    const roundRow = queryOne<DbRoundRow>(
-      db,
-      `SELECT * FROM auction_rounds WHERE id = ? AND event_id = ?`,
-      roundId,
-      event.id,
-    );
-    if (!roundRow) throw new Error('Round not found.');
-    if (roundRow.status !== 'BIDDING_OPEN') {
+  return db.runTransaction(async (tx) => {
+    const roundRef = db.collection(COLLECTIONS.auctionRounds).doc(roundId);
+    const [roundSnap, bidsSnap, teamsSnap] = await Promise.all([
+      tx.get(roundRef),
+      tx.get(db.collection(COLLECTIONS.bids).where('roundId', '==', roundId)),
+      tx.get(db.collection(COLLECTIONS.teams).where('eventId', '==', event.id)),
+    ]);
+
+    const roundData = roundSnap.data();
+    if (!roundSnap.exists || !roundData || roundData.eventId !== event.id) {
+      throw new Error('Round not found.');
+    }
+    if (roundData.status !== 'BIDDING_OPEN') {
       throw new Error('Round must be in BIDDING_OPEN state to lock bids.');
     }
 
-    const rawBids = queryAll<{
-      id: string;
-      teamId: string;
-      teamName: string;
-      amount: number;
-      isPass: number;
-      createdAt: string;
-    }>(
-      db,
-      `SELECT b.id, b.team_id as teamId, t.name as teamName, b.amount, b.is_pass as isPass, b.created_at as createdAt
-       FROM bids b
-       JOIN teams t ON t.id = b.team_id
-       WHERE b.round_id = ?`,
-      roundId,
-    );
+    const teamNameById = new Map<string, string>();
+    for (const tDoc of teamsSnap.docs) {
+      if (tDoc.data()) teamNameById.set(tDoc.id, String(tDoc.data()!.name ?? ''));
+    }
 
-    const ranked = rankBids(
-      rawBids.map((b) => ({
-        id: b.id,
-        teamId: b.teamId,
-        teamName: b.teamName,
-        amount: b.amount,
+    const rawBids = bidsSnap.docs.map((d) => {
+      const b = d.data()!;
+      const tid = String(b.teamId ?? '');
+      return {
+        id: d.id,
+        teamId: tid,
+        teamName: teamNameById.get(tid) ?? '',
+        amount: Number(b.amount ?? 0),
         isPass: Boolean(b.isPass),
-        createdAt: b.createdAt,
-      })),
-    );
+        createdAt: String(b.createdAt ?? ''),
+      };
+    });
+
+    const ranked = rankBids(rawBids);
+    const bidRefById = new Map(bidsSnap.docs.map((d) => [d.id, d.ref]));
 
     for (const r of ranked) {
-      db.prepare(`UPDATE bids SET status = 'LOCKED', rank = ? WHERE id = ?`).run(r.rank, r.bidId);
+      const bRef = bidRefById.get(r.bidId) ?? db.collection(COLLECTIONS.bids).doc(r.bidId);
+      tx.update(bRef, { status: 'LOCKED', rank: r.rank });
     }
 
     const now = new Date().toISOString();
-    db.prepare(
-      `UPDATE auction_rounds
-       SET status = 'BIDS_LOCKED', ranked_bidders_json = ?,
-           bidding_started_at = NULL, bidding_deadline_at = NULL, updated_at = ?
-       WHERE id = ?`,
-    ).run(JSON.stringify(ranked), now, roundId);
+    tx.update(roundRef, {
+      status: 'BIDS_LOCKED',
+      rankedBidders: ranked,
+      biddingStartedAt: null,
+      biddingDeadlineAt: null,
+      updatedAt: now,
+    });
 
-    logEventActivity(
+    const roundNumber = Number(roundData.roundNumber ?? 0);
+    logEventActivityInTx(
       db,
+      tx,
       event.id,
       actorUserId,
       actorRole,
       'BIDS_LOCKED',
-      `Round #${roundRow.round_number} bids ${isAutoLock ? 'automatically locked as bidding timer expired' : 'locked'} (${ranked.length} active bids).`,
+      `Round #${roundNumber} bids ${isAutoLock ? 'automatically locked as bidding timer expired' : 'locked'} (${ranked.length} active bids).`,
     );
 
-    return mapRoundRow(queryOne<DbRoundRow>(db, `SELECT * FROM auction_rounds WHERE id = ?`, roundId)!);
+    return mapRoundDoc(
+      {
+        ...roundData,
+        status: 'BIDS_LOCKED',
+        rankedBidders: ranked,
+        biddingStartedAt: null,
+        biddingDeadlineAt: null,
+        updatedAt: now,
+      },
+      roundId,
+    );
   });
 }
 
-export function revealRoundBids(
-  db: DatabaseSync,
+export async function revealRoundBids(
+  db: FirestoreDb,
   event: EventRecord,
   roundId: string,
   actorUserId: string,
   actorRole: string,
-): AuctionRound {
+): Promise<AuctionRound> {
   assertEventAllowsAuctionOps(event);
-  return runInTransaction(db, () => {
-    const roundRow = queryOne<DbRoundRow>(
-      db,
-      `SELECT * FROM auction_rounds WHERE id = ? AND event_id = ?`,
-      roundId,
-      event.id,
-    );
-    if (!roundRow) throw new Error('Round not found.');
-    if (roundRow.status !== 'BIDS_LOCKED') {
+  return db.runTransaction(async (tx) => {
+    const roundRef = db.collection(COLLECTIONS.auctionRounds).doc(roundId);
+    const roundSnap = await tx.get(roundRef);
+    const roundData = roundSnap.data();
+    if (!roundSnap.exists || !roundData || roundData.eventId !== event.id) {
+      throw new Error('Round not found.');
+    }
+    if (roundData.status !== 'BIDS_LOCKED') {
       throw new Error('Bids must be locked before revealing.');
     }
 
-    const ranked = JSON.parse(roundRow.ranked_bidders_json || '[]') as RankedBidder[];
-    if (ranked[0]) {
-      db.prepare(`UPDATE bids SET status = 'FIRST_OPPORTUNITY' WHERE id = ?`).run(ranked[0].bidId);
+    const round = mapRoundDoc(roundData, roundId);
+    const firstBidRef = round.rankedBidders[0]
+      ? db.collection(COLLECTIONS.bids).doc(round.rankedBidders[0].bidId)
+      : null;
+    const firstBidSnap = firstBidRef ? await tx.get(firstBidRef) : null;
+
+    if (firstBidRef && firstBidSnap?.exists) {
+      tx.update(firstBidRef, { status: 'FIRST_OPPORTUNITY' });
     }
 
     const now = new Date().toISOString();
-    db.prepare(`UPDATE auction_rounds SET status = 'REVEALING_BIDS', updated_at = ? WHERE id = ?`).run(
-      now,
-      roundId,
-    );
+    tx.update(roundRef, { status: 'REVEALING_BIDS', updatedAt: now });
 
-    logEventActivity(
+    logEventActivityInTx(
       db,
+      tx,
       event.id,
       actorUserId,
       actorRole,
       'BIDS_REVEALED',
-      ranked[0]
-        ? `Bids revealed for Round #${roundRow.round_number}: ${ranked[0].teamName} leads at ${ranked[0].amount} credits.`
-        : `Bids revealed for Round #${roundRow.round_number}: all teams passed.`,
+      round.rankedBidders[0]
+        ? `Bids revealed for Round #${round.roundNumber}: ${round.rankedBidders[0].teamName} leads at ${round.rankedBidders[0].amount} credits.`
+        : `Bids revealed for Round #${round.roundNumber}: all teams passed.`,
     );
 
-    return mapRoundRow(queryOne<DbRoundRow>(db, `SELECT * FROM auction_rounds WHERE id = ?`, roundId)!);
+    return { ...round, status: 'REVEALING_BIDS', updatedAt: now };
   });
 }
 
-export function revealRoundQuestion(
-  db: DatabaseSync,
+export async function revealRoundQuestion(
+  db: FirestoreDb,
   event: EventRecord,
   roundId: string,
   actorUserId: string,
   actorRole: string,
-): AuctionRound {
+): Promise<AuctionRound> {
   assertEventAllowsAuctionOps(event);
-  return runInTransaction(db, () => {
-    const roundRow = queryOne<DbRoundRow>(
-      db,
-      `SELECT * FROM auction_rounds WHERE id = ? AND event_id = ?`,
-      roundId,
-      event.id,
-    );
-    if (!roundRow) throw new Error('Round not found.');
-    if (roundRow.status !== 'REVEALING_BIDS' && roundRow.status !== 'QUESTION_REVEALED') {
+  return db.runTransaction(async (tx) => {
+    const roundRef = db.collection(COLLECTIONS.auctionRounds).doc(roundId);
+    const roundSnap = await tx.get(roundRef);
+    const roundData = roundSnap.data();
+    if (!roundSnap.exists || !roundData || roundData.eventId !== event.id) {
+      throw new Error('Round not found.');
+    }
+    if (roundData.status !== 'REVEALING_BIDS' && roundData.status !== 'QUESTION_REVEALED') {
       throw new Error('Reveal bids before revealing the question.');
     }
 
-    const ranked = JSON.parse(roundRow.ranked_bidders_json || '[]') as RankedBidder[];
+    const round = mapRoundDoc(roundData, roundId);
     const now = new Date();
     const nowIso = now.toISOString();
 
-    if (ranked.length === 0) {
-      db.prepare(
-        `UPDATE auction_rounds SET status = 'AUCTION_COMPLETED', outcome_summary = ?, updated_at = ? WHERE id = ?`,
-      ).run('No active bids submitted in this round.', nowIso, roundId);
-      return mapRoundRow(queryOne<DbRoundRow>(db, `SELECT * FROM auction_rounds WHERE id = ?`, roundId)!);
+    if (round.rankedBidders.length === 0) {
+      const summary = 'No active bids submitted in this round.';
+      tx.update(roundRef, {
+        status: 'AUCTION_COMPLETED',
+        outcomeSummary: summary,
+        updatedAt: nowIso,
+      });
+      return {
+        ...round,
+        status: 'AUCTION_COMPLETED',
+        outcomeSummary: summary,
+        updatedAt: nowIso,
+      };
     }
 
-    const deadline = new Date(now.getTime() + roundRow.answer_time_seconds * 1000).toISOString();
-    db.prepare(
-      `UPDATE auction_rounds
-       SET status = 'FIRST_BIDDER_ANSWERING', active_attempt_index = 0,
-           attempt_started_at = ?, attempt_deadline_at = ?, updated_at = ?
-       WHERE id = ?`,
-    ).run(nowIso, deadline, nowIso, roundId);
+    const deadline = new Date(now.getTime() + round.answerTimeSeconds * 1000).toISOString();
+    tx.update(roundRef, {
+      status: 'FIRST_BIDDER_ANSWERING',
+      activeAttemptIndex: 0,
+      attemptStartedAt: nowIso,
+      attemptDeadlineAt: deadline,
+      updatedAt: nowIso,
+    });
 
-    logEventActivity(
+    logEventActivityInTx(
       db,
+      tx,
       event.id,
       actorUserId,
       actorRole,
       'QUESTION_REVEALED',
-      `Question revealed! ${ranked[0].teamName} has ${roundRow.answer_time_seconds}s to answer.`,
+      `Question revealed! ${round.rankedBidders[0]!.teamName} has ${round.answerTimeSeconds}s to answer.`,
     );
 
-    return mapRoundRow(queryOne<DbRoundRow>(db, `SELECT * FROM auction_rounds WHERE id = ?`, roundId)!);
+    return {
+      ...round,
+      status: 'FIRST_BIDDER_ANSWERING',
+      activeAttemptIndex: 0,
+      attemptStartedAt: nowIso,
+      attemptDeadlineAt: deadline,
+      updatedAt: nowIso,
+    };
   });
 }
 
-export function submitRoundAnswer(
-  db: DatabaseSync,
+export async function submitRoundAnswer(
+  db: FirestoreDb,
   params: {
     event: EventRecord;
     roundId: string;
@@ -737,37 +826,56 @@ export function submitRoundAnswer(
     isCorrectOverride?: boolean;
     timedOut?: boolean;
   },
-): AuctionRound {
+): Promise<AuctionRound> {
   const { event, roundId, actorUserId, actorRole, selectedOption, isCorrectOverride, timedOut } =
     params;
   assertEventAllowsAuctionOps(event);
 
-  const txOutcome = runInTransaction(db, () => {
-    const roundRow = queryOne<DbRoundRow>(
-      db,
-      `SELECT * FROM auction_rounds WHERE id = ? AND event_id = ?`,
-      roundId,
-      event.id,
-    );
-    if (!roundRow) throw new Error('Round not found.');
+  const txOutcome = await db.runTransaction(async (tx) => {
+    const roundRef = db.collection(COLLECTIONS.auctionRounds).doc(roundId);
+    const [roundSnap, bidsSnap] = await Promise.all([
+      tx.get(roundRef),
+      tx.get(db.collection(COLLECTIONS.bids).where('roundId', '==', roundId)),
+    ]);
+
+    const roundData = roundSnap.data();
+    if (!roundSnap.exists || !roundData || roundData.eventId !== event.id) {
+      throw new Error('Round not found.');
+    }
     if (
-      roundRow.status !== 'FIRST_BIDDER_ANSWERING' &&
-      roundRow.status !== 'SECOND_BIDDER_ANSWERING'
+      roundData.status !== 'FIRST_BIDDER_ANSWERING' &&
+      roundData.status !== 'SECOND_BIDDER_ANSWERING'
     ) {
       throw new Error('No bidder is currently answering this round.');
     }
 
-    const round = mapRoundRow(roundRow);
+    const round = mapRoundDoc(roundData, roundId);
     const activeBidder = round.rankedBidders[round.activeAttemptIndex];
     if (!activeBidder) {
       throw new Error('No eligible bidder found for current attempt.');
     }
 
+    const teamRef = db.collection(COLLECTIONS.teams).doc(activeBidder.teamId);
+    const questionRef = round.questionId
+      ? db.collection(COLLECTIONS.questions).doc(round.questionId)
+      : null;
+    const bidLockIdem = `bidlock-${round.id}-${activeBidder.teamId}`;
+    const payoutIdem = `payout-${round.id}-${activeBidder.teamId}`;
+    const penaltyIdem = `penalty-${round.id}-${activeBidder.teamId}`;
+
+    const [teamSnap, questionSnap, lockBidLockSnap, lockPayoutSnap, lockPenaltySnap] =
+      await Promise.all([
+        tx.get(teamRef),
+        questionRef ? tx.get(questionRef) : Promise.resolve(null),
+        tx.get(db.collection(COLLECTIONS.uniqueLocks).doc(`tx_idem_${encodeLockPart(bidLockIdem)}`)),
+        tx.get(db.collection(COLLECTIONS.uniqueLocks).doc(`tx_idem_${encodeLockPart(payoutIdem)}`)),
+        tx.get(db.collection(COLLECTIONS.uniqueLocks).doc(`tx_idem_${encodeLockPart(penaltyIdem)}`)),
+      ]);
+
     const now = new Date();
     const deadlinePassed =
-      roundRow.attempt_deadline_at !== null &&
-      now.getTime() > new Date(roundRow.attempt_deadline_at).getTime();
-
+      round.attemptDeadlineAt !== null &&
+      now.getTime() > new Date(round.attemptDeadlineAt).getTime();
     const effectiveTimedOut = Boolean(timedOut || deadlinePassed);
     const rejectedLate = Boolean(!timedOut && deadlinePassed);
 
@@ -780,15 +888,14 @@ export function submitRoundAnswer(
       if (!round.questionId) {
         throw new Error('No linked question found to auto-verify; organizer must adjudicate.');
       }
-      const q = queryOne<{ correct_answer: string; question_type: string }>(
-        db,
-        `SELECT correct_answer, question_type FROM questions WHERE id = ?`,
-        round.questionId,
-      );
-      if (!q) throw new Error('Question record missing.');
-      const expected = q.correct_answer.trim().toLowerCase();
+      if (!questionSnap?.exists || !questionSnap.data()) {
+        throw new Error('Question record missing.');
+      }
+      const qData = questionSnap.data()!;
+      const expected = String(qData.correctAnswer ?? '').trim().toLowerCase();
       const submitted = selectedOption.trim().toLowerCase();
-      if (q.question_type === 'NUMERICAL') {
+      const qType = String(qData.questionType ?? 'MCQ');
+      if (qType === 'NUMERICAL') {
         const expNum = Number(expected);
         const subNum = Number(submitted);
         isCorrect =
@@ -809,89 +916,150 @@ export function submitRoundAnswer(
       config: event.config,
     });
 
+    const teamData = teamSnap.data() ?? {};
+    const existingTxByIdemKey = new Map<string, string>();
+    if (lockBidLockSnap.exists && lockBidLockSnap.data()?.transactionId) {
+      existingTxByIdemKey.set(bidLockIdem, String(lockBidLockSnap.data()!.transactionId));
+    }
+    if (lockPayoutSnap.exists && lockPayoutSnap.data()?.transactionId) {
+      existingTxByIdemKey.set(payoutIdem, String(lockPayoutSnap.data()!.transactionId));
+    }
+    if (lockPenaltySnap.exists && lockPenaltySnap.data()?.transactionId) {
+      existingTxByIdemKey.set(penaltyIdem, String(lockPenaltySnap.data()!.transactionId));
+    }
+
+    const preloaded: TxPreloadedCreditState = {
+      balanceByTeam: teamSnap.exists
+        ? new Map([[activeBidder.teamId, Number(teamData.balance ?? 0)]])
+        : new Map(),
+      existingTxByIdemKey,
+    };
+
+    const bidDocById = new Map(bidsSnap.docs.map((d) => [d.id, d]));
     const nowIso = now.toISOString();
+    const updatedRound: AuctionRound = { ...round, updatedAt: nowIso };
 
     if (isCorrect) {
-      // Lock bid and credit total payout (bid returned + reward profit)
-      applyTeamCreditDelta(db, {
-        eventId: event.id,
-        teamId: activeBidder.teamId,
-        roundId: round.id,
-        delta: -activeBidder.amount,
-        type: 'BID_LOCK',
-        reason: `Round #${round.roundNumber} winning bid committed (${activeBidder.amount} cr)`,
-        adminUserId: actorUserId,
-        idempotencyKey: `bidlock-${round.id}-${activeBidder.teamId}`,
-      });
-      applyTeamCreditDelta(db, {
-        eventId: event.id,
-        teamId: activeBidder.teamId,
-        roundId: round.id,
-        delta: resolution.totalPayout,
-        type: 'REWARD_PAYOUT',
-        reason: `Round #${round.roundNumber} correct answer payout (${round.rewardMultiplier}x on ${activeBidder.amount} cr)`,
-        adminUserId: actorUserId,
-        idempotencyKey: `payout-${round.id}-${activeBidder.teamId}`,
-      });
-
-      db.prepare(`UPDATE teams SET correct_answers = correct_answers + 1 WHERE id = ?`).run(
-        activeBidder.teamId,
+      applyTeamCreditDeltaInTx(
+        db,
+        tx,
+        {
+          eventId: event.id,
+          teamId: activeBidder.teamId,
+          roundId: round.id,
+          delta: -activeBidder.amount,
+          type: 'BID_LOCK',
+          reason: `Round #${round.roundNumber} winning bid committed (${activeBidder.amount} cr)`,
+          adminUserId: actorUserId,
+          idempotencyKey: bidLockIdem,
+        },
+        preloaded,
       );
-      db.prepare(`UPDATE bids SET status = 'WON' WHERE id = ?`).run(activeBidder.bidId);
+      applyTeamCreditDeltaInTx(
+        db,
+        tx,
+        {
+          eventId: event.id,
+          teamId: activeBidder.teamId,
+          roundId: round.id,
+          delta: resolution.totalPayout,
+          type: 'REWARD_PAYOUT',
+          reason: `Round #${round.roundNumber} correct answer payout (${round.rewardMultiplier}x on ${activeBidder.amount} cr)`,
+          adminUserId: actorUserId,
+          idempotencyKey: payoutIdem,
+        },
+        preloaded,
+      );
 
-      // All other non-pass bids that never attempted are returned untouched
+      tx.update(teamRef, {
+        correctAnswers: Number(teamData.correctAnswers ?? 0) + 1,
+      });
+
+      const winBidDoc = bidDocById.get(activeBidder.bidId);
+      tx.update(winBidDoc?.ref ?? db.collection(COLLECTIONS.bids).doc(activeBidder.bidId), {
+        status: 'WON',
+      });
+
       for (const other of round.rankedBidders) {
         if (other.teamId !== activeBidder.teamId) {
-          db.prepare(
-            `UPDATE bids SET status = 'RETURNED' WHERE id = ? AND status NOT IN ('LOST_PENALTY', 'PASSED')`,
-          ).run(other.bidId);
+          const otherDoc = bidDocById.get(other.bidId);
+          const curStatus = otherDoc?.data()?.status;
+          if (curStatus !== 'LOST_PENALTY' && curStatus !== 'PASSED') {
+            tx.update(otherDoc?.ref ?? db.collection(COLLECTIONS.bids).doc(other.bidId), {
+              status: 'RETURNED',
+            });
+          }
         }
       }
 
       const summary = `${activeBidder.teamName} answered correctly! Payout: ${resolution.totalPayout} cr (Net +${resolution.netBalanceDelta} cr).`;
-      db.prepare(
-        `UPDATE auction_rounds
-         SET status = 'AUCTION_COMPLETED', winning_team_id = ?, outcome_summary = ?,
-             attempt_started_at = NULL, attempt_deadline_at = NULL, updated_at = ?
-         WHERE id = ?`,
-      ).run(activeBidder.teamId, summary, nowIso, round.id);
+      tx.update(roundRef, {
+        status: 'AUCTION_COMPLETED',
+        winningTeamId: activeBidder.teamId,
+        outcomeSummary: summary,
+        attemptStartedAt: null,
+        attemptDeadlineAt: null,
+        updatedAt: nowIso,
+      });
 
-      logEventActivity(db, event.id, actorUserId, actorRole, 'ROUND_WON', summary);
+      updatedRound.status = 'AUCTION_COMPLETED';
+      updatedRound.winningTeamId = activeBidder.teamId;
+      updatedRound.outcomeSummary = summary;
+      updatedRound.attemptStartedAt = null;
+      updatedRound.attemptDeadlineAt = null;
+
+      logEventActivityInTx(db, tx, event.id, actorUserId, actorRole, 'ROUND_WON', summary);
     } else {
-      // Incorrect or timeout -> deduct penalty if configured
       if (resolution.netBalanceDelta < 0) {
-        applyTeamCreditDelta(db, {
-          eventId: event.id,
-          teamId: activeBidder.teamId,
-          roundId: round.id,
-          delta: resolution.netBalanceDelta,
-          type: 'PENALTY_DEDUCTION',
-          reason: `Round #${round.roundNumber} ${effectiveTimedOut ? 'timeout' : 'incorrect answer'} bid forfeiture`,
-          adminUserId: actorUserId,
-          idempotencyKey: `penalty-${round.id}-${activeBidder.teamId}`,
-        });
+        applyTeamCreditDeltaInTx(
+          db,
+          tx,
+          {
+            eventId: event.id,
+            teamId: activeBidder.teamId,
+            roundId: round.id,
+            delta: resolution.netBalanceDelta,
+            type: 'PENALTY_DEDUCTION',
+            reason: `Round #${round.roundNumber} ${effectiveTimedOut ? 'timeout' : 'incorrect answer'} bid forfeiture`,
+            adminUserId: actorUserId,
+            idempotencyKey: penaltyIdem,
+          },
+          preloaded,
+        );
       }
 
-      db.prepare(`UPDATE teams SET incorrect_answers = incorrect_answers + 1 WHERE id = ?`).run(
-        activeBidder.teamId,
-      );
-      db.prepare(`UPDATE bids SET status = 'LOST_PENALTY' WHERE id = ?`).run(activeBidder.bidId);
+      tx.update(teamRef, {
+        incorrectAnswers: Number(teamData.incorrectAnswers ?? 0) + 1,
+      });
+
+      const lostBidDoc = bidDocById.get(activeBidder.bidId);
+      tx.update(lostBidDoc?.ref ?? db.collection(COLLECTIONS.bids).doc(activeBidder.bidId), {
+        status: 'LOST_PENALTY',
+      });
 
       if (resolution.shouldAdvanceToNextBidder && resolution.nextAttemptIndex !== null) {
-        const nextBidder = round.rankedBidders[resolution.nextAttemptIndex];
+        const nextBidder = round.rankedBidders[resolution.nextAttemptIndex]!;
         const nextDeadline = new Date(now.getTime() + round.answerTimeSeconds * 1000).toISOString();
-        db.prepare(`UPDATE bids SET status = 'SECOND_OPPORTUNITY' WHERE id = ?`).run(
-          nextBidder.bidId,
-        );
-        db.prepare(
-          `UPDATE auction_rounds
-           SET status = 'SECOND_BIDDER_ANSWERING', active_attempt_index = ?,
-               attempt_started_at = ?, attempt_deadline_at = ?, updated_at = ?
-           WHERE id = ?`,
-        ).run(resolution.nextAttemptIndex, nowIso, nextDeadline, nowIso, round.id);
+        const nextBidDoc = bidDocById.get(nextBidder.bidId);
+        tx.update(nextBidDoc?.ref ?? db.collection(COLLECTIONS.bids).doc(nextBidder.bidId), {
+          status: 'SECOND_OPPORTUNITY',
+        });
+        tx.update(roundRef, {
+          status: 'SECOND_BIDDER_ANSWERING',
+          activeAttemptIndex: resolution.nextAttemptIndex,
+          attemptStartedAt: nowIso,
+          attemptDeadlineAt: nextDeadline,
+          updatedAt: nowIso,
+        });
 
-        logEventActivity(
+        updatedRound.status = 'SECOND_BIDDER_ANSWERING';
+        updatedRound.activeAttemptIndex = resolution.nextAttemptIndex;
+        updatedRound.attemptStartedAt = nowIso;
+        updatedRound.attemptDeadlineAt = nextDeadline;
+
+        logEventActivityInTx(
           db,
+          tx,
           event.id,
           actorUserId,
           actorRole,
@@ -899,28 +1067,33 @@ export function submitRoundAnswer(
           `${activeBidder.teamName} ${effectiveTimedOut ? 'timed out' : 'missed'}. Second opportunity assigned to ${nextBidder.teamName}.`,
         );
       } else {
-        // Return any remaining unattempted bids (3rd+ teams)
         for (const other of round.rankedBidders) {
           if (other.rank > round.maxAnswerAttempts) {
-            db.prepare(`UPDATE bids SET status = 'RETURNED' WHERE id = ?`).run(other.bidId);
+            const otherDoc = bidDocById.get(other.bidId);
+            tx.update(otherDoc?.ref ?? db.collection(COLLECTIONS.bids).doc(other.bidId), {
+              status: 'RETURNED',
+            });
           }
         }
         const summary = `No winning answer within ${Math.min(round.maxAnswerAttempts, round.rankedBidders.length)} allowed opportunity/opportunities.`;
-        db.prepare(
-          `UPDATE auction_rounds
-           SET status = 'AUCTION_COMPLETED', outcome_summary = ?,
-               attempt_started_at = NULL, attempt_deadline_at = NULL, updated_at = ?
-           WHERE id = ?`,
-        ).run(summary, nowIso, round.id);
+        tx.update(roundRef, {
+          status: 'AUCTION_COMPLETED',
+          outcomeSummary: summary,
+          attemptStartedAt: null,
+          attemptDeadlineAt: null,
+          updatedAt: nowIso,
+        });
 
-        logEventActivity(db, event.id, actorUserId, actorRole, 'ROUND_NO_WINNER', summary);
+        updatedRound.status = 'AUCTION_COMPLETED';
+        updatedRound.outcomeSummary = summary;
+        updatedRound.attemptStartedAt = null;
+        updatedRound.attemptDeadlineAt = null;
+
+        logEventActivityInTx(db, tx, event.id, actorUserId, actorRole, 'ROUND_NO_WINNER', summary);
       }
     }
 
-    return {
-      rejectedLate,
-      round: mapRoundRow(queryOne<DbRoundRow>(db, `SELECT * FROM auction_rounds WHERE id = ?`, round.id)!),
-    };
+    return { rejectedLate, round: updatedRound };
   });
 
   if (txOutcome.rejectedLate) {
@@ -930,38 +1103,44 @@ export function submitRoundAnswer(
   return txOutcome.round;
 }
 
-export function processExpiredBiddingDeadline(
-  db: DatabaseSync,
+export async function processExpiredBiddingDeadline(
+  db: FirestoreDb,
   event: EventRecord,
   roundId?: string,
-): { processed: boolean; round: AuctionRound | null } {
+): Promise<{ processed: boolean; round: AuctionRound | null }> {
   if (event.status === 'COMPLETED' || event.status === 'CANCELLED' || event.offlineModeActive) {
     return { processed: false, round: null };
   }
 
-  const candidate = roundId
-    ? queryOne<DbRoundRow>(
-        db,
-        `SELECT * FROM auction_rounds WHERE id = ? AND event_id = ? AND status = 'BIDDING_OPEN'`,
-        roundId,
-        event.id,
-      )
-    : queryOne<DbRoundRow>(
-        db,
-        `SELECT * FROM auction_rounds WHERE event_id = ? AND status = 'BIDDING_OPEN' ORDER BY round_number DESC LIMIT 1`,
-        event.id,
-      );
+  let candidate: AuctionRound | null = null;
+  if (roundId) {
+    const snap = await db.collection(COLLECTIONS.auctionRounds).doc(roundId).get();
+    const d = snap.data();
+    if (snap.exists && d && d.eventId === event.id && d.status === 'BIDDING_OPEN') {
+      candidate = mapRoundDoc(d, snap.id);
+    }
+  } else {
+    const snap = await db
+      .collection(COLLECTIONS.auctionRounds)
+      .where('eventId', '==', event.id)
+      .get();
+    const sorted = snap.docs
+      .filter((d) => d.data()?.status === 'BIDDING_OPEN')
+      .map((d) => mapRoundDoc(d.data()!, d.id))
+      .sort((a, b) => b.roundNumber - a.roundNumber);
+    candidate = sorted[0] ?? null;
+  }
 
-  if (!candidate || !candidate.bidding_deadline_at) {
+  if (!candidate || !candidate.biddingDeadlineAt) {
     return { processed: false, round: null };
   }
 
-  if (Date.now() <= new Date(candidate.bidding_deadline_at).getTime()) {
+  if (Date.now() <= new Date(candidate.biddingDeadlineAt).getTime()) {
     return { processed: false, round: null };
   }
 
   try {
-    const updated = lockRoundBids(
+    const updated = await lockRoundBids(
       db,
       event,
       candidate.id,
@@ -975,38 +1154,52 @@ export function processExpiredBiddingDeadline(
   }
 }
 
-export function processExpiredAnswerDeadline(
-  db: DatabaseSync,
+export async function processExpiredAnswerDeadline(
+  db: FirestoreDb,
   event: EventRecord,
   roundId?: string,
-): { processed: boolean; round: AuctionRound | null } {
+): Promise<{ processed: boolean; round: AuctionRound | null }> {
   if (event.status === 'COMPLETED' || event.status === 'CANCELLED' || event.offlineModeActive) {
     return { processed: false, round: null };
   }
 
-  const candidate = roundId
-    ? queryOne<DbRoundRow>(
-        db,
-        `SELECT * FROM auction_rounds WHERE id = ? AND event_id = ? AND status IN ('FIRST_BIDDER_ANSWERING', 'SECOND_BIDDER_ANSWERING')`,
-        roundId,
-        event.id,
-      )
-    : queryOne<DbRoundRow>(
-        db,
-        `SELECT * FROM auction_rounds WHERE event_id = ? AND status IN ('FIRST_BIDDER_ANSWERING', 'SECOND_BIDDER_ANSWERING') ORDER BY round_number DESC LIMIT 1`,
-        event.id,
-      );
+  let candidate: AuctionRound | null = null;
+  if (roundId) {
+    const snap = await db.collection(COLLECTIONS.auctionRounds).doc(roundId).get();
+    const d = snap.data();
+    if (
+      snap.exists &&
+      d &&
+      d.eventId === event.id &&
+      (d.status === 'FIRST_BIDDER_ANSWERING' || d.status === 'SECOND_BIDDER_ANSWERING')
+    ) {
+      candidate = mapRoundDoc(d, snap.id);
+    }
+  } else {
+    const snap = await db
+      .collection(COLLECTIONS.auctionRounds)
+      .where('eventId', '==', event.id)
+      .get();
+    const sorted = snap.docs
+      .filter((d) => {
+        const st = d.data()?.status;
+        return st === 'FIRST_BIDDER_ANSWERING' || st === 'SECOND_BIDDER_ANSWERING';
+      })
+      .map((d) => mapRoundDoc(d.data()!, d.id))
+      .sort((a, b) => b.roundNumber - a.roundNumber);
+    candidate = sorted[0] ?? null;
+  }
 
-  if (!candidate || !candidate.attempt_deadline_at) {
+  if (!candidate || !candidate.attemptDeadlineAt) {
     return { processed: false, round: null };
   }
 
-  if (Date.now() <= new Date(candidate.attempt_deadline_at).getTime()) {
+  if (Date.now() <= new Date(candidate.attemptDeadlineAt).getTime()) {
     return { processed: false, round: null };
   }
 
   try {
-    const updated = submitRoundAnswer(db, {
+    const updated = await submitRoundAnswer(db, {
       event,
       roundId: candidate.id,
       actorUserId: event.ownerUserId,
@@ -1019,84 +1212,101 @@ export function processExpiredAnswerDeadline(
   }
 }
 
-export function pauseAuctionRound(
-  db: DatabaseSync,
+export async function pauseAuctionRound(
+  db: FirestoreDb,
   event: EventRecord,
   roundId: string,
   actorUserId: string,
   actorRole: string,
-): AuctionRound {
+): Promise<AuctionRound> {
   assertEventAllowsAuctionOps(event);
 
-  return runInTransaction(db, () => {
-    const roundRow = queryOne<DbRoundRow>(
-      db,
-      `SELECT * FROM auction_rounds WHERE id = ? AND event_id = ?`,
-      roundId,
-      event.id,
-    );
-    if (!roundRow) throw new Error('Round not found.');
-    if (roundRow.status === 'ROUND_COMPLETED' || roundRow.status === 'AUCTION_COMPLETED') {
+  return db.runTransaction(async (tx) => {
+    const roundRef = db.collection(COLLECTIONS.auctionRounds).doc(roundId);
+    const roundSnap = await tx.get(roundRef);
+    const roundData = roundSnap.data();
+    if (!roundSnap.exists || !roundData || roundData.eventId !== event.id) {
+      throw new Error('Round not found.');
+    }
+
+    const round = mapRoundDoc(roundData, roundId);
+    if (round.status === 'ROUND_COMPLETED' || round.status === 'AUCTION_COMPLETED') {
       throw new Error('Completed rounds cannot be paused.');
     }
-    if (roundRow.status === 'PAUSED') {
+    if (round.status === 'PAUSED') {
       throw new Error('Round is already paused.');
     }
 
     const now = Date.now();
-    const activeDeadline = roundRow.bidding_deadline_at ?? roundRow.attempt_deadline_at;
+    const nowIso = new Date(now).toISOString();
+    const activeDeadline = round.biddingDeadlineAt ?? round.attemptDeadlineAt;
     const remainingMs = activeDeadline
       ? Math.max(0, new Date(activeDeadline).getTime() - now)
       : null;
 
-    db.prepare(
-      `UPDATE auction_rounds
-       SET status = 'PAUSED', paused_from_status = ?, remaining_ms_on_pause = ?,
-           bidding_started_at = NULL, bidding_deadline_at = NULL,
-           attempt_started_at = NULL, attempt_deadline_at = NULL, updated_at = ?
-       WHERE id = ?`,
-    ).run(roundRow.status, remainingMs, new Date(now).toISOString(), roundRow.id);
+    tx.update(roundRef, {
+      status: 'PAUSED',
+      pausedFromStatus: round.status,
+      remainingMsOnPause: remainingMs,
+      biddingStartedAt: null,
+      biddingDeadlineAt: null,
+      attemptStartedAt: null,
+      attemptDeadlineAt: null,
+      updatedAt: nowIso,
+    });
 
-    logEventActivity(
+    logEventActivityInTx(
       db,
+      tx,
       event.id,
       actorUserId,
       actorRole,
       'ROUND_PAUSED',
-      `Round #${roundRow.round_number} paused (saved state: ${roundRow.status}${
+      `Round #${round.roundNumber} paused (saved state: ${round.status}${
         remainingMs !== null ? `, ${Math.ceil(remainingMs / 1000)}s remaining` : ''
       }).`,
     );
 
-    return mapRoundRow(queryOne<DbRoundRow>(db, `SELECT * FROM auction_rounds WHERE id = ?`, roundRow.id)!);
+    return {
+      ...round,
+      status: 'PAUSED',
+      pausedFromStatus: round.status,
+      remainingMsOnPause: remainingMs,
+      biddingStartedAt: null,
+      biddingDeadlineAt: null,
+      attemptStartedAt: null,
+      attemptDeadlineAt: null,
+      updatedAt: nowIso,
+    };
   });
 }
 
-export function resumeAuctionRound(
-  db: DatabaseSync,
+export async function resumeAuctionRound(
+  db: FirestoreDb,
   event: EventRecord,
   roundId: string,
   actorUserId: string,
   actorRole: string,
-): AuctionRound {
+): Promise<AuctionRound> {
   assertEventAllowsAuctionOps(event);
   if (event.offlineModeActive) {
     throw new Error('Exit Manual Offline Mode before resuming the online round.');
   }
 
-  return runInTransaction(db, () => {
-    const roundRow = queryOne<DbRoundRow>(
-      db,
-      `SELECT * FROM auction_rounds WHERE id = ? AND event_id = ?`,
-      roundId,
-      event.id,
-    );
-    if (!roundRow) throw new Error('Round not found.');
-    if (roundRow.status !== 'PAUSED' || !roundRow.paused_from_status) {
+  return db.runTransaction(async (tx) => {
+    const roundRef = db.collection(COLLECTIONS.auctionRounds).doc(roundId);
+    const roundSnap = await tx.get(roundRef);
+    const roundData = roundSnap.data();
+    if (!roundSnap.exists || !roundData || roundData.eventId !== event.id) {
+      throw new Error('Round not found.');
+    }
+
+    const round = mapRoundDoc(roundData, roundId);
+    if (round.status !== 'PAUSED' || !round.pausedFromStatus) {
       throw new Error('Round is not paused or has no saved state to resume.');
     }
 
-    const restoredStatus = roundRow.paused_from_status;
+    const restoredStatus = round.pausedFromStatus;
     const now = Date.now();
     const nowIso = new Date(now).toISOString();
 
@@ -1104,11 +1314,12 @@ export function resumeAuctionRound(
     let nextBiddingDeadlineAt: string | null = null;
     let nextStartedAt: string | null = null;
     let nextDeadlineAt: string | null = null;
+
     if (restoredStatus === 'BIDDING_OPEN') {
       const remainingMs =
-        roundRow.remaining_ms_on_pause !== null
-          ? Math.max(0, roundRow.remaining_ms_on_pause)
-          : (roundRow.bidding_time_seconds ?? 45) * 1000;
+        round.remainingMsOnPause !== null && round.remainingMsOnPause !== undefined
+          ? Math.max(0, round.remainingMsOnPause)
+          : (round.biddingTimeSeconds ?? 45) * 1000;
       nextBiddingStartedAt = nowIso;
       nextBiddingDeadlineAt = new Date(now + remainingMs).toISOString();
     } else if (
@@ -1116,171 +1327,248 @@ export function resumeAuctionRound(
       restoredStatus === 'SECOND_BIDDER_ANSWERING'
     ) {
       const remainingMs =
-        roundRow.remaining_ms_on_pause !== null
-          ? Math.max(0, roundRow.remaining_ms_on_pause)
-          : roundRow.answer_time_seconds * 1000;
+        round.remainingMsOnPause !== null && round.remainingMsOnPause !== undefined
+          ? Math.max(0, round.remainingMsOnPause)
+          : round.answerTimeSeconds * 1000;
       nextStartedAt = nowIso;
       nextDeadlineAt = new Date(now + remainingMs).toISOString();
     }
 
-    db.prepare(
-      `UPDATE auction_rounds
-       SET status = ?, paused_from_status = NULL, remaining_ms_on_pause = NULL,
-           bidding_started_at = ?, bidding_deadline_at = ?,
-           attempt_started_at = ?, attempt_deadline_at = ?, updated_at = ?
-       WHERE id = ?`,
-    ).run(
-      restoredStatus,
-      nextBiddingStartedAt,
-      nextBiddingDeadlineAt,
-      nextStartedAt,
-      nextDeadlineAt,
-      nowIso,
-      roundRow.id,
-    );
+    tx.update(roundRef, {
+      status: restoredStatus,
+      pausedFromStatus: null,
+      remainingMsOnPause: null,
+      biddingStartedAt: nextBiddingStartedAt,
+      biddingDeadlineAt: nextBiddingDeadlineAt,
+      attemptStartedAt: nextStartedAt,
+      attemptDeadlineAt: nextDeadlineAt,
+      updatedAt: nowIso,
+    });
 
-    logEventActivity(
+    logEventActivityInTx(
       db,
+      tx,
       event.id,
       actorUserId,
       actorRole,
       'ROUND_RESUMED',
-      `Round #${roundRow.round_number} resumed to ${restoredStatus}.`,
+      `Round #${round.roundNumber} resumed to ${restoredStatus}.`,
     );
 
-    return mapRoundRow(queryOne<DbRoundRow>(db, `SELECT * FROM auction_rounds WHERE id = ?`, roundRow.id)!);
+    return {
+      ...round,
+      status: restoredStatus,
+      pausedFromStatus: null,
+      remainingMsOnPause: null,
+      biddingStartedAt: nextBiddingStartedAt,
+      biddingDeadlineAt: nextBiddingDeadlineAt,
+      attemptStartedAt: nextStartedAt,
+      attemptDeadlineAt: nextDeadlineAt,
+      updatedAt: nowIso,
+    };
   });
 }
 
-export function revealRoundAnswer(
-  db: DatabaseSync,
+export async function revealRoundAnswer(
+  db: FirestoreDb,
   event: EventRecord,
   roundId: string,
   actorUserId: string,
   actorRole: string,
-): AuctionRound {
+): Promise<AuctionRound> {
   assertEventAllowsAuctionOps(event);
-  return runInTransaction(db, () => {
-    const roundRow = queryOne<DbRoundRow>(
-      db,
-      `SELECT * FROM auction_rounds WHERE id = ? AND event_id = ?`,
-      roundId,
-      event.id,
-    );
-    if (!roundRow) throw new Error('Round not found.');
-    if (roundRow.status !== 'AUCTION_COMPLETED' && roundRow.status !== 'ROUND_COMPLETED') {
-      throw new Error('Complete the bidding and answering opportunities before revealing the official answer.');
+  return db.runTransaction(async (tx) => {
+    const roundRef = db.collection(COLLECTIONS.auctionRounds).doc(roundId);
+    const roundSnap = await tx.get(roundRef);
+    const roundData = roundSnap.data();
+    if (!roundSnap.exists || !roundData || roundData.eventId !== event.id) {
+      throw new Error('Round not found.');
+    }
+
+    const round = mapRoundDoc(roundData, roundId);
+    if (round.status !== 'AUCTION_COMPLETED' && round.status !== 'ROUND_COMPLETED') {
+      throw new Error(
+        'Complete the bidding and answering opportunities before revealing the official answer.',
+      );
     }
 
     const now = new Date().toISOString();
-    db.prepare(
-      `UPDATE auction_rounds SET answer_revealed = 1, updated_at = ? WHERE id = ?`,
-    ).run(now, roundId);
+    tx.update(roundRef, { answerRevealed: true, updatedAt: now });
 
-    logEventActivity(
+    logEventActivityInTx(
       db,
+      tx,
       event.id,
       actorUserId,
       actorRole,
       'ANSWER_REVEALED',
-      `Official answer and explanation revealed on projector for Turn #${roundRow.round_number}.`,
+      `Official answer and explanation revealed on projector for Turn #${round.roundNumber}.`,
     );
 
-    return mapRoundRow(queryOne<DbRoundRow>(db, `SELECT * FROM auction_rounds WHERE id = ?`, roundId)!);
+    return { ...round, answerRevealed: true, updatedAt: now };
   });
 }
 
-export function completeRoundWithBonuses(
-  db: DatabaseSync,
+export async function completeRoundWithBonuses(
+  db: FirestoreDb,
   event: EventRecord,
   roundId: string,
   actorUserId: string,
   actorRole: string,
 ) {
   assertEventAllowsAuctionOps(event);
-  return runInTransaction(db, () => {
-    const roundRow = queryOne<DbRoundRow>(
-      db,
-      `SELECT * FROM auction_rounds WHERE id = ? AND event_id = ?`,
-      roundId,
-      event.id,
-    );
-    if (!roundRow) throw new Error('Round not found.');
-    if (roundRow.status !== 'AUCTION_COMPLETED') {
+  return db.runTransaction(async (tx) => {
+    const roundRef = db.collection(COLLECTIONS.auctionRounds).doc(roundId);
+    const [roundSnap, bidsSnap, roundTxSnap, teamsSnap] = await Promise.all([
+      tx.get(roundRef),
+      tx.get(db.collection(COLLECTIONS.bids).where('roundId', '==', roundId)),
+      tx.get(db.collection(COLLECTIONS.transactions).where('roundId', '==', roundId)),
+      tx.get(db.collection(COLLECTIONS.teams).where('eventId', '==', event.id)),
+    ]);
+
+    const roundData = roundSnap.data();
+    if (!roundSnap.exists || !roundData || roundData.eventId !== event.id) {
+      throw new Error('Round not found.');
+    }
+
+    const round = mapRoundDoc(roundData, roundId);
+    if (round.status !== 'AUCTION_COMPLETED') {
       throw new Error('Auction must be completed before finalizing the round.');
     }
 
-    const bidsInRound = queryAll<{ teamId: string; isPass: number; amount: number }>(
-      db,
-      `SELECT team_id as teamId, is_pass as isPass, amount FROM bids WHERE round_id = ?`,
-      roundId,
+    const alreadyRewarded = new Set(
+      roundTxSnap.docs
+        .filter((d) => d.data()?.type === 'PARTICIPATION_BONUS')
+        .map((d) => String(d.data()!.teamId ?? '')),
     );
 
-    const existingBonusRows = queryAll<{ teamId: string }>(
-      db,
-      `SELECT team_id as teamId FROM transactions WHERE round_id = ? AND type = 'PARTICIPATION_BONUS'`,
-      roundId,
-    );
-    const alreadyRewarded = new Set(existingBonusRows.map((r) => r.teamId));
+    const bidsInRound = bidsSnap.docs.map((d) => {
+      const b = d.data()!;
+      return {
+        teamId: String(b.teamId ?? ''),
+        isPass: Boolean(b.isPass),
+        amount: Number(b.amount ?? 0),
+      };
+    });
 
     const eligibleTeamIds = getEligibleBonusTeamIds({
-      bidsInRound: bidsInRound.map((b) => ({
-        teamId: b.teamId,
-        isPass: Boolean(b.isPass),
-        amount: b.amount,
-      })),
+      bidsInRound,
       alreadyRewardedTeamIds: alreadyRewarded,
       config: event.config,
     });
 
-    for (const teamId of eligibleTeamIds) {
-      applyTeamCreditDelta(db, {
-        eventId: event.id,
-        teamId,
-        roundId,
-        delta: event.config.participationBonus.amount,
-        type: 'PARTICIPATION_BONUS',
-        reason: `Round #${roundRow.round_number} participation bonus (+${event.config.participationBonus.amount} cr)`,
-        adminUserId: actorUserId,
-        idempotencyKey: `bonus-${roundId}-${teamId}`,
-      });
+    const lockSnaps = await Promise.all(
+      eligibleTeamIds.map((tid) =>
+        tx.get(
+          db
+            .collection(COLLECTIONS.uniqueLocks)
+            .doc(`tx_idem_${encodeLockPart(`bonus-${roundId}-${tid}`)}`),
+        ),
+      ),
+    );
+
+    const existingTxByIdemKey = new Map<string, string>();
+    eligibleTeamIds.forEach((tid, idx) => {
+      const snap = lockSnaps[idx];
+      if (snap?.exists && snap.data()?.transactionId) {
+        existingTxByIdemKey.set(`bonus-${roundId}-${tid}`, String(snap.data()!.transactionId));
+      }
+    });
+
+    const balanceByTeam = new Map<string, number>();
+    const teamRows = teamsSnap.docs.map((d) => {
+      const t = d.data()!;
+      const bal = Number(t.balance ?? 0);
+      balanceByTeam.set(d.id, bal);
+      return {
+        teamId: d.id,
+        teamName: String(t.name ?? ''),
+        balance: bal,
+        correctAnswers: Number(t.correctAnswers ?? 0),
+        incorrectAnswers: Number(t.incorrectAnswers ?? 0),
+        createdAt: String(t.createdAt ?? ''),
+      };
+    });
+
+    const preloaded: TxPreloadedCreditState = {
+      balanceByTeam,
+      existingTxByIdemKey,
+    };
+
+    for (const tid of eligibleTeamIds) {
+      applyTeamCreditDeltaInTx(
+        db,
+        tx,
+        {
+          eventId: event.id,
+          teamId: tid,
+          roundId,
+          delta: event.config.participationBonus.amount,
+          type: 'PARTICIPATION_BONUS',
+          reason: `Round #${round.roundNumber} participation bonus (+${event.config.participationBonus.amount} cr)`,
+          adminUserId: actorUserId,
+          idempotencyKey: `bonus-${roundId}-${tid}`,
+        },
+        preloaded,
+      );
     }
 
     const now = new Date().toISOString();
-    db.prepare(
-      `UPDATE auction_rounds SET status = 'ROUND_COMPLETED', bonuses_distributed = 1, updated_at = ? WHERE id = ?`,
-    ).run(now, roundId);
+    tx.update(roundRef, {
+      status: 'ROUND_COMPLETED',
+      bonusesDistributed: true,
+      updatedAt: now,
+    });
 
-    // Record leaderboard snapshot
-    const rankings = queryAll(
-      db,
-      `SELECT id as teamId, name as teamName, balance, correct_answers as correctAnswers, incorrect_answers as incorrectAnswers
-       FROM teams WHERE event_id = ? ORDER BY balance DESC, correct_answers DESC, created_at ASC`,
-      event.id,
-    );
-    db.prepare(
-      `INSERT INTO leaderboard_snapshots (id, event_id, round_id, rankings_json, created_at)
-       VALUES (?, ?, ?, ?, ?)`,
-    ).run(`snap_${crypto.randomUUID()}`, event.id, roundId, JSON.stringify(rankings), now);
+    const rankings = teamRows
+      .map((t) => ({
+        teamId: t.teamId,
+        teamName: t.teamName,
+        balance: preloaded.balanceByTeam.get(t.teamId) ?? t.balance,
+        correctAnswers: t.correctAnswers,
+        incorrectAnswers: t.incorrectAnswers,
+        createdAt: t.createdAt,
+      }))
+      .sort((a, b) => {
+        if (b.balance !== a.balance) return b.balance - a.balance;
+        if (b.correctAnswers !== a.correctAnswers) return b.correctAnswers - a.correctAnswers;
+        return a.createdAt.localeCompare(b.createdAt);
+      })
+      .map(({ createdAt: _c, ...rest }) => rest);
 
-    logEventActivity(
+    const snapId = `snap_${crypto.randomUUID()}`;
+    tx.set(db.collection(COLLECTIONS.leaderboardSnapshots).doc(snapId), {
+      id: snapId,
+      eventId: event.id,
+      roundId,
+      rankings,
+      createdAt: now,
+    });
+
+    logEventActivityInTx(
       db,
+      tx,
       event.id,
       actorUserId,
       actorRole,
       'ROUND_COMPLETED',
-      `Round #${roundRow.round_number} completed. Participation bonus awarded to ${eligibleTeamIds.length} team(s).`,
+      `Round #${round.roundNumber} completed. Participation bonus awarded to ${eligibleTeamIds.length} team(s).`,
     );
 
     return {
-      round: mapRoundRow(queryOne<DbRoundRow>(db, `SELECT * FROM auction_rounds WHERE id = ?`, roundId)!),
+      round: {
+        ...round,
+        status: 'ROUND_COMPLETED' as const,
+        bonusesDistributed: true,
+        updatedAt: now,
+      },
       bonusAwardedCount: eligibleTeamIds.length,
     };
   });
 }
 
-export function skipQuestionInRound(
-  db: DatabaseSync,
+export async function skipQuestionInRound(
+  db: FirestoreDb,
   params: {
     event: EventRecord;
     questionId: string;
@@ -1292,36 +1580,27 @@ export function skipQuestionInRound(
 ) {
   const { event, questionId, unskip = false, stageRound, actorUserId, actorRole } = params;
   assertEventAllowsAuctionOps(event);
-  return runInTransaction(db, () => {
-    const q = queryOne<{
-      id: string;
-      category: string;
-      difficulty: string;
-      used_in_round_id: string | null;
-      skipped_at: string | null;
-      is_recovery_pool: number;
-    }>(
-      db,
-      `SELECT id, category, difficulty, used_in_round_id, skipped_at, is_recovery_pool FROM questions WHERE id = ? AND event_id = ?`,
-      questionId,
-      event.id,
-    );
-    if (!q) throw new Error('Question not found in this event.');
-    if (q.is_recovery_pool === 1) {
+  return db.runTransaction(async (tx) => {
+    const qRef = db.collection(COLLECTIONS.questions).doc(questionId);
+    const qSnap = await tx.get(qRef);
+    const q = qSnap.data();
+    if (!qSnap.exists || !q || q.eventId !== event.id) {
+      throw new Error('Question not found in this event.');
+    }
+    if (q.isRecoveryPool) {
       throw new Error('Recovery pool questions cannot be skipped here.');
     }
-    if (q.used_in_round_id) {
+    if (q.usedInRoundId) {
       throw new Error('Completed auction questions cannot be marked skipped.');
     }
 
     const now = new Date().toISOString();
     const effectiveStage = stageRound ?? event.activeStageRound ?? 1;
     if (unskip) {
-      db.prepare(`UPDATE questions SET skipped_at = NULL, skipped_in_stage = NULL WHERE id = ?`).run(
-        questionId,
-      );
-      logEventActivity(
+      tx.update(qRef, { skippedAt: null, skippedInStage: null });
+      logEventActivityInTx(
         db,
+        tx,
         event.id,
         actorUserId,
         actorRole,
@@ -1329,13 +1608,10 @@ export function skipQuestionInRound(
         `Restored previously skipped question (${q.category} • ${q.difficulty}) to available pool.`,
       );
     } else {
-      db.prepare(`UPDATE questions SET skipped_at = ?, skipped_in_stage = ? WHERE id = ?`).run(
-        now,
-        effectiveStage,
-        questionId,
-      );
-      logEventActivity(
+      tx.update(qRef, { skippedAt: now, skippedInStage: effectiveStage });
+      logEventActivityInTx(
         db,
+        tx,
         event.id,
         actorUserId,
         actorRole,
@@ -1348,8 +1624,8 @@ export function skipQuestionInRound(
   });
 }
 
-export function changeEventStageRound(
-  db: DatabaseSync,
+export async function changeEventStageRound(
+  db: FirestoreDb,
   params: {
     event: EventRecord;
     targetStageRound: number;
@@ -1362,46 +1638,55 @@ export function changeEventStageRound(
   assertEventAllowsAuctionOps(event);
 
   if (targetStageRound < 1 || targetStageRound > event.config.levels.length) {
-    throw new Error(`Invalid round ${targetStageRound}; event has ${event.config.levels.length} round(s).`);
+    throw new Error(
+      `Invalid round ${targetStageRound}; event has ${event.config.levels.length} round(s).`,
+    );
   }
 
-  return runInTransaction(db, () => {
-    const activeTurn = queryOne<{ id: string; status: string }>(
-      db,
-      `SELECT id, status FROM auction_rounds WHERE event_id = ? AND status != 'ROUND_COMPLETED'`,
-      event.id,
-    );
+  return db.runTransaction(async (tx) => {
+    const [roundsSnap, questionsSnap] = await Promise.all([
+      tx.get(db.collection(COLLECTIONS.auctionRounds).where('eventId', '==', event.id)),
+      skipRemaining
+        ? tx.get(db.collection(COLLECTIONS.questions).where('eventId', '==', event.id))
+        : Promise.resolve(null),
+    ]);
+
+    const activeTurn = roundsSnap.docs.find((d) => d.data()?.status !== 'ROUND_COMPLETED');
     if (activeTurn) {
       throw new Error('End or complete the active live question before switching rounds.');
     }
 
     const prevStage = event.activeStageRound ?? 1;
     const prevLevel = event.config.levels[prevStage - 1];
-    const targetLevel = event.config.levels[targetStageRound - 1];
+    const targetLevel = event.config.levels[targetStageRound - 1]!;
     const now = new Date().toISOString();
 
     let skippedCount = 0;
-    if (skipRemaining && prevLevel) {
-      const res = db
-        .prepare(
-          `UPDATE questions
-           SET skipped_at = ?, skipped_in_stage = ?
-           WHERE event_id = ? AND UPPER(difficulty) = UPPER(?)
-             AND used_in_round_id IS NULL AND skipped_at IS NULL AND is_recovery_pool = 0`,
-        )
-        .run(now, prevStage, event.id, prevLevel.key);
-      skippedCount = Number(res.changes ?? 0);
+    if (skipRemaining && prevLevel && questionsSnap) {
+      for (const qDoc of questionsSnap.docs) {
+        const q = qDoc.data();
+        if (
+          q &&
+          !q.isRecoveryPool &&
+          !q.usedInRoundId &&
+          !q.skippedAt &&
+          String(q.difficulty ?? '').toUpperCase() === prevLevel.key.toUpperCase()
+        ) {
+          tx.update(qDoc.ref, { skippedAt: now, skippedInStage: prevStage });
+          skippedCount += 1;
+        }
+      }
     }
 
-    db.prepare(`UPDATE events SET active_stage_round = ?, updated_at = ? WHERE id = ?`).run(
-      targetStageRound,
-      now,
-      event.id,
-    );
+    tx.update(db.collection(COLLECTIONS.events).doc(event.id), {
+      activeStageRound: targetStageRound,
+      updatedAt: now,
+    });
 
     const actionWord = targetStageRound > prevStage ? 'Moved' : 'Returned';
-    logEventActivity(
+    logEventActivityInTx(
       db,
+      tx,
       event.id,
       actorUserId,
       actorRole,
@@ -1419,40 +1704,43 @@ export function changeEventStageRound(
   });
 }
 
-export function endActiveQuestionTurn(
-  db: DatabaseSync,
+export async function endActiveQuestionTurn(
+  db: FirestoreDb,
   params: {
     event: EventRecord;
     roundId: string;
     actorUserId: string;
     actorRole: string;
   },
-) {
+): Promise<AuctionRound> {
   const { event, roundId, actorUserId, actorRole } = params;
   assertEventAllowsAuctionOps(event);
 
-  return runInTransaction(db, () => {
-    const roundRow = queryOne<DbRoundRow>(
-      db,
-      `SELECT * FROM auction_rounds WHERE id = ? AND event_id = ?`,
-      roundId,
-      event.id,
-    );
-    if (!roundRow) throw new Error('Active round turn not found.');
-    if (roundRow.status === 'ROUND_COMPLETED') {
+  return db.runTransaction(async (tx) => {
+    const roundRef = db.collection(COLLECTIONS.auctionRounds).doc(roundId);
+    const [roundSnap, roundTxSnap] = await Promise.all([
+      tx.get(roundRef),
+      tx.get(db.collection(COLLECTIONS.transactions).where('roundId', '==', roundId)),
+    ]);
+
+    const roundData = roundSnap.data();
+    if (!roundSnap.exists || !roundData || roundData.eventId !== event.id) {
+      throw new Error('Active round turn not found.');
+    }
+    const round = mapRoundDoc(roundData, roundId);
+    if (round.status === 'ROUND_COMPLETED') {
       throw new Error('This round turn is already completed.');
     }
 
     const now = new Date().toISOString();
-    const txCount =
-      queryOne<{ cnt: number }>(db, `SELECT COUNT(*) as cnt FROM transactions WHERE round_id = ?`, roundId)
-        ?.cnt ?? 0;
+    const txCount = roundTxSnap.size;
 
-    // Never mark an unanswered skipped question as completed; preserve any completed credit transactions intact
-    if (roundRow.question_id && txCount === 0) {
-      db.prepare(
-        `UPDATE questions SET used_in_round_id = NULL, skipped_at = ?, skipped_in_stage = ? WHERE id = ?`,
-      ).run(now, event.activeStageRound ?? 1, roundRow.question_id);
+    if (round.questionId && txCount === 0) {
+      tx.update(db.collection(COLLECTIONS.questions).doc(round.questionId), {
+        usedInRoundId: null,
+        skippedAt: now,
+        skippedInStage: event.activeStageRound ?? 1,
+      });
     }
 
     const summary =
@@ -1460,25 +1748,37 @@ export function endActiveQuestionTurn(
         ? 'Turn ended manually by organizer (resolved transactions preserved).'
         : 'Turn ended manually by organizer (question marked skipped).';
 
-    db.prepare(
-      `UPDATE auction_rounds SET status = 'ROUND_COMPLETED', outcome_summary = ?, attempt_started_at = NULL, attempt_deadline_at = NULL, updated_at = ? WHERE id = ?`,
-    ).run(summary, now, roundId);
+    tx.update(roundRef, {
+      status: 'ROUND_COMPLETED',
+      outcomeSummary: summary,
+      attemptStartedAt: null,
+      attemptDeadlineAt: null,
+      updatedAt: now,
+    });
 
-    logEventActivity(
+    logEventActivityInTx(
       db,
+      tx,
       event.id,
       actorUserId,
       actorRole,
       'ROUND_ENDED_MANUALLY',
-      `Auction #${roundRow.round_number} ended manually by organizer.`,
+      `Auction #${round.roundNumber} ended manually by organizer.`,
     );
 
-    return mapRoundRow(queryOne<DbRoundRow>(db, `SELECT * FROM auction_rounds WHERE id = ?`, roundId)!);
+    return {
+      ...round,
+      status: 'ROUND_COMPLETED',
+      outcomeSummary: summary,
+      attemptStartedAt: null,
+      attemptDeadlineAt: null,
+      updatedAt: now,
+    };
   });
 }
 
-export function endEventFromLiveRoom(
-  db: DatabaseSync,
+export async function endEventFromLiveRoom(
+  db: FirestoreDb,
   params: {
     event: EventRecord;
     actorUserId: string;
@@ -1490,24 +1790,24 @@ export function endEventFromLiveRoom(
     throw new Error(`Event is already ${event.status}.`);
   }
 
-  return runInTransaction(db, () => {
-    const activeTurn = queryOne<{ id: string }>(
-      db,
-      `SELECT id FROM auction_rounds WHERE event_id = ? AND status != 'ROUND_COMPLETED'`,
-      event.id,
+  return db.runTransaction(async (tx) => {
+    const roundsSnap = await tx.get(
+      db.collection(COLLECTIONS.auctionRounds).where('eventId', '==', event.id),
     );
+    const activeTurn = roundsSnap.docs.find((d) => d.data()?.status !== 'ROUND_COMPLETED');
     if (activeTurn) {
       throw new Error('End or complete the active live question before ending the event.');
     }
 
     const now = new Date().toISOString();
-    db.prepare(`UPDATE events SET status = 'COMPLETED', updated_at = ? WHERE id = ?`).run(
-      now,
-      event.id,
-    );
+    tx.update(db.collection(COLLECTIONS.events).doc(event.id), {
+      status: 'COMPLETED',
+      updatedAt: now,
+    });
 
-    logEventActivity(
+    logEventActivityInTx(
       db,
+      tx,
       event.id,
       actorUserId,
       actorRole,
@@ -1519,122 +1819,154 @@ export function endEventFromLiveRoom(
   });
 }
 
-interface DbRecoverySessionRow {
+export interface RecoverySessionDoc {
   id: string;
-  event_id: string;
-  team_id: string;
-  chosen_topic: string;
-  chosen_index: number;
-  topics_json: string;
-  question_id: string | null;
-  started_at: string;
-  deadline_at: string;
+  eventId: string;
+  teamId: string;
+  chosenTopic: string;
+  chosenIndex: number;
+  topics: string[];
+  questionId: string | null;
+  startedAt: string;
+  deadlineAt: string;
   status: 'PENDING_ANSWER' | 'COMPLETED_WIN' | 'COMPLETED_LOSS' | 'EXPIRED';
-  reward_awarded: number;
-  created_at: string;
-  updated_at: string;
+  rewardAwarded: number;
+  createdAt: string;
+  updatedAt: string;
 }
 
-function loadPublicRecoveryQuestion(db: DatabaseSync, questionId: string | null) {
-  if (!questionId) return null;
-  const q = queryOne<{
-    id: string;
-    category: string;
-    difficulty: string;
-    question_type: string;
-    prompt: string;
-    options_json: string;
-    images_json: string;
-  }>(
-    db,
-    `SELECT id, category, difficulty, question_type, prompt, options_json, images_json FROM questions WHERE id = ?`,
-    questionId,
-  );
-  if (!q) return null;
+function mapRecoverySessionDoc(doc: Record<string, unknown>, idFallback?: string): RecoverySessionDoc {
+  const rawTopics = doc.topics ?? doc.topics_json;
+  const topics = (
+    Array.isArray(rawTopics) ? rawTopics : rawTopics ? JSON.parse(String(rawTopics)) : []
+  ) as string[];
   return {
-    id: q.id,
-    category: q.category,
-    difficulty: q.difficulty,
-    questionType: (q.question_type || 'MCQ') as 'MCQ' | 'NUMERICAL' | 'DESCRIPTIVE',
-    prompt: q.prompt,
-    options: JSON.parse(q.options_json || '[]') as string[],
-    images: JSON.parse(q.images_json || '[]'),
+    id: String(doc.id ?? idFallback ?? ''),
+    eventId: String(doc.eventId ?? doc.event_id ?? ''),
+    teamId: String(doc.teamId ?? doc.team_id ?? ''),
+    chosenTopic: String(doc.chosenTopic ?? doc.chosen_topic ?? ''),
+    chosenIndex: Number(doc.chosenIndex ?? doc.chosen_index ?? 0),
+    topics,
+    questionId: (doc.questionId ?? doc.question_id ?? null) as string | null,
+    startedAt: String(doc.startedAt ?? doc.started_at ?? ''),
+    deadlineAt: String(doc.deadlineAt ?? doc.deadline_at ?? ''),
+    status: (doc.status ?? 'PENDING_ANSWER') as RecoverySessionDoc['status'],
+    rewardAwarded: Number(doc.rewardAwarded ?? doc.reward_awarded ?? 0),
+    createdAt: String(doc.createdAt ?? doc.created_at ?? ''),
+    updatedAt: String(doc.updatedAt ?? doc.updated_at ?? ''),
   };
 }
 
-function expireRecoverySessionIfNeeded(
-  db: DatabaseSync,
+function formatPublicRecoveryQuestion(qData: Record<string, unknown> | undefined, qId: string | null) {
+  if (!qData || !qId) return null;
+  const rawOpts = qData.options ?? qData.options_json;
+  const options = (
+    Array.isArray(rawOpts) ? rawOpts : rawOpts ? JSON.parse(String(rawOpts)) : []
+  ) as string[];
+  const rawImgs = qData.images ?? qData.images_json;
+  const images = Array.isArray(rawImgs) ? rawImgs : rawImgs ? JSON.parse(String(rawImgs)) : [];
+  return {
+    id: qId,
+    category: String(qData.category ?? ''),
+    difficulty: String(qData.difficulty ?? 'MEDIUM'),
+    questionType: (qData.questionType || qData.question_type || 'MCQ') as
+      | 'MCQ'
+      | 'NUMERICAL'
+      | 'DESCRIPTIVE',
+    prompt: String(qData.prompt ?? ''),
+    options,
+    images,
+  };
+}
+
+function applyRecoveryExpirationInTx(
+  db: FirestoreDb,
+  tx: FirestoreTransaction,
   event: EventRecord,
-  session: DbRecoverySessionRow,
+  session: RecoverySessionDoc,
+  teamData: Record<string, unknown>,
   actorUserId: string,
-): DbRecoverySessionRow {
+): RecoverySessionDoc {
   if (session.status !== 'PENDING_ANSWER') return session;
-  if (Date.now() <= new Date(session.deadline_at).getTime()) return session;
+  if (Date.now() <= new Date(session.deadlineAt).getTime()) return session;
 
   const nowIso = new Date().toISOString();
-  db.prepare(
-    `UPDATE recovery_sessions SET status = 'EXPIRED', reward_awarded = 0, updated_at = ? WHERE id = ?`,
-  ).run(nowIso, session.id);
-  db.prepare(`UPDATE teams SET recovery_used = recovery_used + 1 WHERE id = ? AND recovery_used = 0`).run(
-    session.team_id,
-  );
-  const team = queryOne<{ name: string }>(db, `SELECT name FROM teams WHERE id = ?`, session.team_id);
-  logEventActivity(
+  tx.update(db.collection(COLLECTIONS.recoverySessions).doc(session.id), {
+    status: 'EXPIRED',
+    rewardAwarded: 0,
+    updatedAt: nowIso,
+  });
+  const currentRecUsed = Number(teamData.recoveryUsed ?? 0);
+  if (currentRecUsed === 0) {
+    tx.update(db.collection(COLLECTIONS.teams).doc(session.teamId), {
+      recoveryUsed: currentRecUsed + 1,
+    });
+  }
+  logEventActivityInTx(
     db,
+    tx,
     event.id,
     actorUserId,
     'SYSTEM_TIMER',
     'RECOVERY_EXPIRED',
-    `${team?.name ?? session.team_id} timed out on Recovery Spin Wheel (0 credit penalty).`,
+    `${String(teamData.name ?? session.teamId)} timed out on Recovery Spin Wheel (0 credit penalty).`,
   );
-  return { ...session, status: 'EXPIRED', reward_awarded: 0, updated_at: nowIso };
+  return { ...session, status: 'EXPIRED', rewardAwarded: 0, updatedAt: nowIso };
 }
 
-export function spinRecoveryWheel(
-  db: DatabaseSync,
+export async function spinRecoveryWheel(
+  db: FirestoreDb,
   event: EventRecord,
   teamId: string,
   userId: string,
 ) {
   assertEventAllowsAuctionOps(event);
 
-  const outcome = runInTransaction(db, () => {
-    const team = queryOne<{
-      id: string;
-      name: string;
-      balance: number;
-      recovery_used: number;
-      status: 'ACTIVE' | 'DISQUALIFIED';
-    }>(db, `SELECT id, name, balance, recovery_used, status FROM teams WHERE id = ? AND event_id = ?`, teamId, event.id);
+  const outcome = await db.runTransaction(async (tx) => {
+    const teamRef = db.collection(COLLECTIONS.teams).doc(teamId);
+    const deterministicSessionId = `${event.id}_${teamId}`;
+    const recRef = db.collection(COLLECTIONS.recoverySessions).doc(deterministicSessionId);
 
-    if (!team) throw new Error('Team not found.');
+    const [teamSnap, recSnap, legacyRecSnap, roundsSnap, questionsSnap] = await Promise.all([
+      tx.get(teamRef),
+      tx.get(recRef),
+      tx.get(db.collection(COLLECTIONS.recoverySessions).where('eventId', '==', event.id)),
+      tx.get(db.collection(COLLECTIONS.auctionRounds).where('eventId', '==', event.id)),
+      tx.get(db.collection(COLLECTIONS.questions).where('eventId', '==', event.id)),
+    ]);
 
-    const existing = queryOne<DbRecoverySessionRow>(
-      db,
-      `SELECT * FROM recovery_sessions WHERE event_id = ? AND team_id = ?`,
-      event.id,
-      team.id,
-    );
+    const teamData = teamSnap.data();
+    if (!teamSnap.exists || !teamData || teamData.eventId !== event.id) {
+      throw new Error('Team not found.');
+    }
 
-    if (existing) {
-      const checked = expireRecoverySessionIfNeeded(db, event, existing, userId);
+    const existingDoc = recSnap.exists
+      ? recSnap
+      : legacyRecSnap.docs.find((d) => d.data()?.teamId === teamId);
+    const questionDocById = new Map(questionsSnap.docs.map((d) => [d.id, d.data()!]));
+
+    if (existingDoc?.data()) {
+      const existingSession = mapRecoverySessionDoc(existingDoc.data()!, existingDoc.id);
+      const checked = applyRecoveryExpirationInTx(db, tx, event, existingSession, teamData, userId);
       if (checked.status === 'PENDING_ANSWER') {
-        const topics = JSON.parse(checked.topics_json) as string[];
         const remainingSeconds = Math.max(
           1,
-          Math.ceil((new Date(checked.deadline_at).getTime() - Date.now()) / 1000),
+          Math.ceil((new Date(checked.deadlineAt).getTime() - Date.now()) / 1000),
         );
         return {
           expired: false as const,
           resumed: true,
-          chosenTopic: checked.chosen_topic,
-          chosenIndex: checked.chosen_index,
-          topics,
+          chosenTopic: checked.chosenTopic,
+          chosenIndex: checked.chosenIndex,
+          topics: checked.topics,
           answerTimeSeconds: remainingSeconds,
           rewardAmount: event.config.recoveryRule.rewardAmount,
-          startedAt: checked.started_at,
-          deadlineAt: checked.deadline_at,
-          question: loadPublicRecoveryQuestion(db, checked.question_id),
+          startedAt: checked.startedAt,
+          deadlineAt: checked.deadlineAt,
+          question: formatPublicRecoveryQuestion(
+            checked.questionId ? questionDocById.get(checked.questionId) : undefined,
+            checked.questionId,
+          ),
         };
       }
       if (checked.status === 'EXPIRED') {
@@ -1643,17 +1975,12 @@ export function spinRecoveryWheel(
       throw new Error('Team has already used its recovery spin for this event.');
     }
 
-    const completedRound = queryOne<{ id: string }>(
-      db,
-      `SELECT id FROM auction_rounds WHERE event_id = ? AND status = 'ROUND_COMPLETED' LIMIT 1`,
-      event.id,
-    );
-
+    const completedRound = roundsSnap.docs.find((d) => d.data()?.status === 'ROUND_COMPLETED');
     const elig = checkRecoveryEligibility({
       team: {
-        balance: team.balance,
-        recoveryUsed: team.recovery_used,
-        status: team.status,
+        balance: Number(teamData.balance ?? 0),
+        recoveryUsed: Number(teamData.recoveryUsed ?? 0),
+        status: (teamData.status ?? 'ACTIVE') as 'ACTIVE' | 'DISQUALIFIED',
       },
       config: event.config,
       hasCompletedRound: Boolean(completedRound),
@@ -1667,50 +1994,47 @@ export function spinRecoveryWheel(
       throw new Error('No recovery topics configured for this event.');
     }
     const chosenIndex = crypto.randomInt(0, topics.length);
-    const chosenTopic = topics[chosenIndex];
+    const chosenTopic = topics[chosenIndex]!;
 
-    const question = queryOne<{ id: string }>(
-      db,
-      `SELECT id
-       FROM questions
-       WHERE event_id = ? AND LOWER(category) = LOWER(?) AND is_recovery_pool = 1
-       ORDER BY RANDOM() LIMIT 1`,
-      event.id,
-      chosenTopic,
+    const poolQuestions = questionsSnap.docs.filter(
+      (d) =>
+        Boolean(d.data()?.isRecoveryPool) &&
+        String(d.data()?.category ?? '').toLowerCase() === chosenTopic.toLowerCase(),
     );
+    const pickedQuestion =
+      poolQuestions.length > 0
+        ? poolQuestions[crypto.randomInt(0, poolQuestions.length)]
+        : undefined;
 
     const now = Date.now();
     const nowIso = new Date(now).toISOString();
     const answerTimeSeconds = event.config.recoveryRule.answerTimeSeconds;
     const deadlineIso = new Date(now + answerTimeSeconds * 1000).toISOString();
-    const sessionId = `rec_${crypto.randomUUID()}`;
 
-    db.prepare(
-      `INSERT INTO recovery_sessions (
-        id, event_id, team_id, chosen_topic, chosen_index, topics_json,
-        question_id, started_at, deadline_at, status, reward_awarded, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING_ANSWER', 0, ?, ?)`,
-    ).run(
-      sessionId,
-      event.id,
-      team.id,
+    tx.set(recRef, {
+      id: deterministicSessionId,
+      eventId: event.id,
+      teamId,
       chosenTopic,
       chosenIndex,
-      JSON.stringify(topics),
-      question?.id ?? null,
-      nowIso,
-      deadlineIso,
-      nowIso,
-      nowIso,
-    );
+      topics,
+      questionId: pickedQuestion?.id ?? null,
+      startedAt: nowIso,
+      deadlineAt: deadlineIso,
+      status: 'PENDING_ANSWER',
+      rewardAwarded: 0,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    });
 
-    logEventActivity(
+    logEventActivityInTx(
       db,
+      tx,
       event.id,
       userId,
       'TEAM_LEAD',
       'RECOVERY_SPIN',
-      `${team.name} spun the Recovery Wheel and landed on "${chosenTopic}".`,
+      `${String(teamData.name)} spun the Recovery Wheel and landed on "${chosenTopic}".`,
     );
 
     return {
@@ -1723,7 +2047,7 @@ export function spinRecoveryWheel(
       rewardAmount: event.config.recoveryRule.rewardAmount,
       startedAt: nowIso,
       deadlineAt: deadlineIso,
-      question: loadPublicRecoveryQuestion(db, question?.id ?? null),
+      question: formatPublicRecoveryQuestion(pickedQuestion?.data(), pickedQuestion?.id ?? null),
     };
   });
 
@@ -1733,8 +2057,8 @@ export function spinRecoveryWheel(
   return outcome;
 }
 
-export function resolveRecoveryAnswer(
-  db: DatabaseSync,
+export async function resolveRecoveryAnswer(
+  db: FirestoreDb,
   params: {
     event: EventRecord;
     teamId: string;
@@ -1745,49 +2069,68 @@ export function resolveRecoveryAnswer(
     actorUserId: string;
   },
 ) {
-  const { event, teamId, questionId, selectedOption, isCorrectOverride, timedOut, actorUserId } = params;
+  const { event, teamId, questionId, selectedOption, isCorrectOverride, timedOut, actorUserId } =
+    params;
   assertEventAllowsAuctionOps(event);
 
-  const outcome = runInTransaction(db, () => {
-    const team = queryOne<{ id: string; name: string }>(
-      db,
-      `SELECT id, name FROM teams WHERE id = ? AND event_id = ?`,
-      teamId,
-      event.id,
-    );
-    if (!team) throw new Error('Team not found.');
+  const outcome = await db.runTransaction(async (tx) => {
+    const teamRef = db.collection(COLLECTIONS.teams).doc(teamId);
+    const recRef = db.collection(COLLECTIONS.recoverySessions).doc(`${event.id}_${teamId}`);
+    const recoveryIdem = `recovery-${event.id}-${teamId}`;
+    const lockRef = db
+      .collection(COLLECTIONS.uniqueLocks)
+      .doc(`tx_idem_${encodeLockPart(recoveryIdem)}`);
 
-    const session = queryOne<DbRecoverySessionRow>(
-      db,
-      `SELECT * FROM recovery_sessions WHERE event_id = ? AND team_id = ?`,
-      event.id,
-      team.id,
-    );
-    if (!session) {
+    const [teamSnap, recSnap, legacyRecSnap, lockSnap] = await Promise.all([
+      tx.get(teamRef),
+      tx.get(recRef),
+      tx.get(db.collection(COLLECTIONS.recoverySessions).where('eventId', '==', event.id)),
+      tx.get(lockRef),
+    ]);
+
+    const teamData = teamSnap.data();
+    if (!teamSnap.exists || !teamData || teamData.eventId !== event.id) {
+      throw new Error('Team not found.');
+    }
+
+    const sessionDoc = recSnap.exists
+      ? recSnap
+      : legacyRecSnap.docs.find((d) => d.data()?.teamId === teamId);
+    if (!sessionDoc?.data()) {
       throw new Error('No recovery session started for this team. Spin the wheel first.');
     }
+    const session = mapRecoverySessionDoc(sessionDoc.data()!, sessionDoc.id);
     if (session.status !== 'PENDING_ANSWER') {
       throw new Error('Recovery challenge has already been completed or expired.');
     }
 
+    const effectiveQuestionId = session.questionId ?? questionId;
+    const questionSnap = effectiveQuestionId
+      ? await tx.get(db.collection(COLLECTIONS.questions).doc(effectiveQuestionId))
+      : null;
+
     const now = Date.now();
     const nowIso = new Date(now).toISOString();
-    const deadlinePassed = now > new Date(session.deadline_at).getTime();
+    const deadlinePassed = now > new Date(session.deadlineAt).getTime();
 
     if (timedOut || deadlinePassed) {
-      db.prepare(
-        `UPDATE recovery_sessions SET status = 'EXPIRED', reward_awarded = 0, updated_at = ? WHERE id = ?`,
-      ).run(nowIso, session.id);
-      db.prepare(`UPDATE teams SET recovery_used = recovery_used + 1 WHERE id = ? AND recovery_used = 0`).run(
-        team.id,
-      );
-      logEventActivity(
+      tx.update(sessionDoc.ref, {
+        status: 'EXPIRED',
+        rewardAwarded: 0,
+        updatedAt: nowIso,
+      });
+      const currentRecUsed = Number(teamData.recoveryUsed ?? 0);
+      if (currentRecUsed === 0) {
+        tx.update(teamRef, { recoveryUsed: currentRecUsed + 1 });
+      }
+      logEventActivityInTx(
         db,
+        tx,
         event.id,
         actorUserId,
         'TEAM_LEAD',
         'RECOVERY_EXPIRED',
-        `${team.name} timed out on the recovery challenge (0 credit penalty).`,
+        `${String(teamData.name)} timed out on the recovery challenge (0 credit penalty).`,
       );
       return {
         rejectedLate: !timedOut && deadlinePassed,
@@ -1796,63 +2139,79 @@ export function resolveRecoveryAnswer(
       };
     }
 
-    const effectiveQuestionId = session.question_id ?? questionId;
     let isCorrect = false;
     if (typeof isCorrectOverride === 'boolean') {
       isCorrect = isCorrectOverride;
     } else if (effectiveQuestionId && selectedOption !== undefined) {
-      const q = queryOne<{ correct_answer: string }>(
-        db,
-        `SELECT correct_answer FROM questions WHERE id = ? AND event_id = ?`,
-        effectiveQuestionId,
-        event.id,
-      );
-      if (!q) throw new Error('Recovery question not found.');
-      isCorrect = q.correct_answer.trim().toLowerCase() === selectedOption.trim().toLowerCase();
+      if (!questionSnap?.exists || questionSnap.data()?.eventId !== event.id) {
+        throw new Error('Recovery question not found.');
+      }
+      isCorrect =
+        String(questionSnap.data()!.correctAnswer ?? '').trim().toLowerCase() ===
+        selectedOption.trim().toLowerCase();
     } else {
       throw new Error('Please choose an answer option.');
     }
 
-    db.prepare(`UPDATE teams SET recovery_used = recovery_used + 1 WHERE id = ? AND recovery_used = 0`).run(
-      team.id,
-    );
+    const currentRecUsed = Number(teamData.recoveryUsed ?? 0);
+    if (currentRecUsed === 0) {
+      tx.update(teamRef, { recoveryUsed: currentRecUsed + 1 });
+    }
 
     if (isCorrect) {
       const reward = event.config.recoveryRule.rewardAmount;
-      applyTeamCreditDelta(db, {
-        eventId: event.id,
-        teamId: team.id,
-        roundId: null,
-        delta: reward,
-        type: 'RECOVERY_REWARD',
-        reason: `Recovery Spin Wheel correct answer reward (+${reward} cr)`,
-        adminUserId: actorUserId,
-        idempotencyKey: `recovery-${event.id}-${team.id}`,
-      });
-      db.prepare(
-        `UPDATE recovery_sessions SET status = 'COMPLETED_WIN', reward_awarded = ?, updated_at = ? WHERE id = ?`,
-      ).run(reward, nowIso, session.id);
-      logEventActivity(
+      const preloaded: TxPreloadedCreditState = {
+        balanceByTeam: new Map([[teamId, Number(teamData.balance ?? 0)]]),
+        existingTxByIdemKey:
+          lockSnap.exists && lockSnap.data()?.transactionId
+            ? new Map([[recoveryIdem, String(lockSnap.data()!.transactionId)]])
+            : new Map(),
+      };
+      applyTeamCreditDeltaInTx(
         db,
+        tx,
+        {
+          eventId: event.id,
+          teamId,
+          roundId: null,
+          delta: reward,
+          type: 'RECOVERY_REWARD',
+          reason: `Recovery Spin Wheel correct answer reward (+${reward} cr)`,
+          adminUserId: actorUserId,
+          idempotencyKey: recoveryIdem,
+        },
+        preloaded,
+      );
+      tx.update(sessionDoc.ref, {
+        status: 'COMPLETED_WIN',
+        rewardAwarded: reward,
+        updatedAt: nowIso,
+      });
+      logEventActivityInTx(
+        db,
+        tx,
         event.id,
         actorUserId,
         'TEAM_LEAD',
         'RECOVERY_WON',
-        `${team.name} answered the recovery challenge correctly (+${reward} cr)!`,
+        `${String(teamData.name)} answered the recovery challenge correctly (+${reward} cr)!`,
       );
       return { rejectedLate: false, isCorrect: true, rewardAwarded: reward };
     }
 
-    db.prepare(
-      `UPDATE recovery_sessions SET status = 'COMPLETED_LOSS', reward_awarded = 0, updated_at = ? WHERE id = ?`,
-    ).run(nowIso, session.id);
-    logEventActivity(
+    tx.update(sessionDoc.ref, {
+      status: 'COMPLETED_LOSS',
+      rewardAwarded: 0,
+      updatedAt: nowIso,
+    });
+    logEventActivityInTx(
       db,
+      tx,
       event.id,
       actorUserId,
       'TEAM_LEAD',
       'RECOVERY_MISSED',
-      `${team.name} missed the recovery challenge (0 credit penalty).`,
+      `${String(teamData.name)} missed the recovery challenge (0 credit penalty).`,
     );
     return { rejectedLate: false, isCorrect: false, rewardAwarded: 0 };
   });
@@ -1864,8 +2223,8 @@ export function resolveRecoveryAnswer(
   return { isCorrect: outcome.isCorrect, rewardAwarded: outcome.rewardAwarded };
 }
 
-export function getFilteredLiveState(
-  db: DatabaseSync,
+export async function getFilteredLiveState(
+  db: FirestoreDb,
   event: EventRecord,
   access: {
     role: string | null;
@@ -1874,44 +2233,52 @@ export function getFilteredLiveState(
     userId: string | undefined;
   },
 ) {
-  // Automatically enforce expired bidding & answer deadlines using server time
-  processExpiredBiddingDeadline(db, event);
-  processExpiredAnswerDeadline(db, event);
+  await processExpiredBiddingDeadline(db, event);
+  await processExpiredAnswerDeadline(db, event);
 
-  const teams = queryAll<{
-    id: string;
-    name: string;
-    logoUrl: string | null;
-    avatarUrl: string | null;
-    balance: number;
-    correctAnswers: number;
-    incorrectAnswers: number;
-    recoveryUsed: number;
-    status: 'ACTIVE' | 'DISQUALIFIED';
-  }>(
-    db,
-    `SELECT id, name, logo_url as logoUrl, avatar_url as avatarUrl, balance, correct_answers as correctAnswers,
-            incorrect_answers as incorrectAnswers, recovery_used as recoveryUsed, status
-     FROM teams WHERE event_id = ? ORDER BY balance DESC, correct_answers DESC, created_at ASC`,
-    event.id,
-  );
+  const [teamsSnap, roundsSnap, questionsSnap, activitiesSnap, txSnap, myTmSnap] = await Promise.all([
+    db.collection(COLLECTIONS.teams).where('eventId', '==', event.id).get(),
+    db.collection(COLLECTIONS.auctionRounds).where('eventId', '==', event.id).get(),
+    db.collection(COLLECTIONS.questions).where('eventId', '==', event.id).get(),
+    db.collection(COLLECTIONS.eventActivities).where('eventId', '==', event.id).get(),
+    db.collection(COLLECTIONS.transactions).where('eventId', '==', event.id).get(),
+    access.userId
+      ? db.collection(COLLECTIONS.teamMembers).doc(`${event.id}_${access.userId}`).get()
+      : Promise.resolve(null),
+  ]);
 
-  let myTeamId: string | null = null;
-  if (access.userId) {
-    myTeamId =
-      queryOne<{ team_id: string }>(
-        db,
-        `SELECT team_id FROM team_members WHERE event_id = ? AND user_id = ?`,
-        event.id,
-        access.userId,
-      )?.team_id ?? null;
-  }
+  const teams = teamsSnap.docs
+    .map((d) => {
+      const t = d.data()!;
+      return {
+        id: d.id,
+        name: String(t.name ?? ''),
+        logoUrl: (t.logoUrl ?? null) as string | null,
+        avatarUrl: (t.avatarUrl ?? null) as string | null,
+        balance: Number(t.balance ?? 0),
+        correctAnswers: Number(t.correctAnswers ?? 0),
+        incorrectAnswers: Number(t.incorrectAnswers ?? 0),
+        recoveryUsed: Number(t.recoveryUsed ?? 0),
+        status: (t.status ?? 'ACTIVE') as 'ACTIVE' | 'DISQUALIFIED',
+        createdAt: String(t.createdAt ?? ''),
+      };
+    })
+    .sort((a, b) => {
+      if (b.balance !== a.balance) return b.balance - a.balance;
+      if (b.correctAnswers !== a.correctAnswers) return b.correctAnswers - a.correctAnswers;
+      return a.createdAt.localeCompare(b.createdAt);
+    })
+    .map(({ createdAt: _c, ...rest }) => rest);
 
-  const latestRoundRow = queryOne<DbRoundRow>(
-    db,
-    `SELECT * FROM auction_rounds WHERE event_id = ? ORDER BY round_number DESC LIMIT 1`,
-    event.id,
-  );
+  const teamNameById = new Map(teams.map((t) => [t.id, t.name]));
+  const myTeamId = myTmSnap?.exists ? String(myTmSnap.data()?.teamId ?? '') || null : null;
+
+  const sortedRounds = roundsSnap.docs
+    .map((d) => mapRoundDoc(d.data()!, d.id))
+    .sort((a, b) => b.roundNumber - a.roundNumber);
+  const latestRound = sortedRounds[0] ?? null;
+
+  const questionMap = new Map(questionsSnap.docs.map((d) => [d.id, d.data()!]));
 
   let currentRound: (AuctionRound & {
     question: {
@@ -1931,38 +2298,31 @@ export function getFilteredLiveState(
     submittedTeamIds: string[];
   }) | null = null;
 
-  if (latestRoundRow) {
-    const round = mapRoundRow(latestRoundRow);
+  if (latestRound) {
     const isAdminOrOrg = access.canOperateAuction || access.canManageQuestions;
     const isQuestionVisible =
       isAdminOrOrg ||
-      round.status === 'QUESTION_REVEALED' ||
-      round.status === 'FIRST_BIDDER_ANSWERING' ||
-      round.status === 'SECOND_BIDDER_ANSWERING' ||
-      round.status === 'AUCTION_COMPLETED' ||
-      round.status === 'ROUND_COMPLETED';
+      latestRound.status === 'QUESTION_REVEALED' ||
+      latestRound.status === 'FIRST_BIDDER_ANSWERING' ||
+      latestRound.status === 'SECOND_BIDDER_ANSWERING' ||
+      latestRound.status === 'AUCTION_COMPLETED' ||
+      latestRound.status === 'ROUND_COMPLETED';
 
-    const isAnswerVisible = isAdminOrOrg || Boolean(round.answerRevealed);
+    const isAnswerVisible = isAdminOrOrg || Boolean(latestRound.answerRevealed);
 
     let questionPayload = null;
-    if (round.questionId && isQuestionVisible) {
-      const q = queryOne<{
-        id: string;
-        category: string;
-        difficulty: string;
-        question_type: string;
-        prompt: string;
-        options_json: string;
-        images_json: string;
-        correct_answer: string;
-        explanation: string | null;
-      }>(db, `SELECT * FROM questions WHERE id = ?`, round.questionId);
+    if (latestRound.questionId && isQuestionVisible) {
+      const q = questionMap.get(latestRound.questionId);
       if (q) {
-        const allMainQuestions = queryAll<{ id: string; difficulty: string }>(
-          db,
-          `SELECT id, difficulty FROM questions WHERE event_id = ? AND is_recovery_pool = 0 ORDER BY created_at ASC`,
-          event.id,
-        );
+        const allMainQuestions = questionsSnap.docs
+          .filter((d) => !d.data()?.isRecoveryPool)
+          .map((d) => ({
+            id: d.id,
+            difficulty: String(d.data()?.difficulty ?? ''),
+            createdAt: String(d.data()?.createdAt ?? ''),
+          }))
+          .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+
         const sortedMain = [...allMainQuestions].sort((a, b) => {
           const ai = event.config.levels.findIndex(
             (l) => l.key.toUpperCase() === a.difficulty.toUpperCase(),
@@ -1972,70 +2332,80 @@ export function getFilteredLiveState(
           );
           return (ai >= 0 ? ai : 99) - (bi >= 0 ? bi : 99);
         });
-        const idxInAll = sortedMain.findIndex((item) => item.id === q.id);
+        const idxInAll = sortedMain.findIndex((item) => item.id === latestRound.questionId);
+        const rawOpts = q.options ?? q.options_json;
+        const options = (
+          Array.isArray(rawOpts) ? rawOpts : rawOpts ? JSON.parse(String(rawOpts)) : []
+        ) as string[];
+        const rawImgs = q.images ?? q.images_json;
+        const images = Array.isArray(rawImgs)
+          ? rawImgs
+          : rawImgs
+            ? JSON.parse(String(rawImgs))
+            : [];
+
         questionPayload = {
-          id: q.id,
+          id: latestRound.questionId,
           questionNumber: idxInAll >= 0 ? idxInAll + 1 : undefined,
           totalQuestions: sortedMain.length > 0 ? sortedMain.length : undefined,
-          category: q.category,
-          difficulty: q.difficulty,
-          questionType: (q.question_type || 'MCQ') as 'MCQ' | 'NUMERICAL' | 'DESCRIPTIVE',
-          prompt: q.prompt,
-          options: JSON.parse(q.options_json || '[]') as string[],
-          images: JSON.parse(q.images_json || '[]'),
-          ...(isAnswerVisible ? { correctAnswer: q.correct_answer, explanation: q.explanation } : {}),
+          category: String(q.category ?? ''),
+          difficulty: String(q.difficulty ?? ''),
+          questionType: (q.questionType || 'MCQ') as 'MCQ' | 'NUMERICAL' | 'DESCRIPTIVE',
+          prompt: String(q.prompt ?? ''),
+          options,
+          images,
+          ...(isAnswerVisible
+            ? {
+                correctAnswer: String(q.correctAnswer ?? ''),
+                explanation: (q.explanation ?? null) as string | null,
+              }
+            : {}),
         };
       }
     }
 
-    const roundBids = queryAll<{
-      id: string;
-      eventId: string;
-      roundId: string;
-      teamId: string;
-      submittedByUserId: string;
-      amount: number;
-      isPass: number;
-      status: Bid['status'];
-      rank: number | null;
-      createdAt: string;
-      updatedAt: string;
-    }>(
-      db,
-      `SELECT id, event_id as eventId, round_id as roundId, team_id as teamId,
-              submitted_by_user_id as submittedByUserId, amount, is_pass as isPass,
-              status, rank, created_at as createdAt, updated_at as updatedAt
-       FROM bids WHERE round_id = ?`,
-      round.id,
-    );
+    const roundBidsSnap = await db
+      .collection(COLLECTIONS.bids)
+      .where('roundId', '==', latestRound.id)
+      .get();
+
+    const roundBids = roundBidsSnap.docs.map((d) => {
+      const b = d.data()!;
+      return {
+        id: d.id,
+        eventId: String(b.eventId ?? event.id),
+        roundId: String(b.roundId ?? latestRound.id),
+        teamId: String(b.teamId ?? ''),
+        submittedByUserId: String(b.submittedByUserId ?? ''),
+        amount: Number(b.amount ?? 0),
+        isPass: Boolean(b.isPass),
+        status: String(b.status ?? 'SUBMITTED') as Bid['status'],
+        rank: (b.rank ?? null) as number | null,
+        createdAt: String(b.createdAt ?? ''),
+        updatedAt: String(b.updatedAt ?? ''),
+      };
+    });
 
     const myBidRow = myTeamId ? roundBids.find((b) => b.teamId === myTeamId) : undefined;
     const bidsRevealed =
       isAdminOrOrg ||
-      round.status === 'REVEALING_BIDS' ||
-      round.status === 'QUESTION_REVEALED' ||
-      round.status === 'FIRST_BIDDER_ANSWERING' ||
-      round.status === 'SECOND_BIDDER_ANSWERING' ||
-      round.status === 'AUCTION_COMPLETED' ||
-      round.status === 'ROUND_COMPLETED';
+      latestRound.status === 'REVEALING_BIDS' ||
+      latestRound.status === 'QUESTION_REVEALED' ||
+      latestRound.status === 'FIRST_BIDDER_ANSWERING' ||
+      latestRound.status === 'SECOND_BIDDER_ANSWERING' ||
+      latestRound.status === 'AUCTION_COMPLETED' ||
+      latestRound.status === 'ROUND_COMPLETED';
 
     currentRound = {
-      ...round,
-      rankedBidders: bidsRevealed ? round.rankedBidders : [],
+      ...latestRound,
+      rankedBidders: bidsRevealed ? latestRound.rankedBidders : [],
       question: questionPayload,
-      myBid: myBidRow
-        ? { ...myBidRow, isPass: Boolean(myBidRow.isPass) }
-        : null,
+      myBid: myBidRow ?? null,
       submittedTeamIds: roundBids.map((b) => b.teamId),
     };
   }
 
-  const completedRound = queryOne<{ id: string }>(
-    db,
-    `SELECT id FROM auction_rounds WHERE event_id = ? AND status = 'ROUND_COMPLETED' LIMIT 1`,
-    event.id,
-  );
-  const myTeam = myTeamId ? teams.find((t) => t.id === myTeamId) : undefined;
+  const completedRound = sortedRounds.find((r) => r.status === 'ROUND_COMPLETED');
   let activeRecoverySession: {
     chosenTopic: string;
     chosenIndex: number;
@@ -2044,165 +2414,145 @@ export function getFilteredLiveState(
     rewardAmount: number;
     startedAt: string;
     deadlineAt: string;
-    question: ReturnType<typeof loadPublicRecoveryQuestion>;
+    question: ReturnType<typeof formatPublicRecoveryQuestion>;
   } | null = null;
 
-  if (myTeam) {
-    const recRow = queryOne<DbRecoverySessionRow>(
-      db,
-      `SELECT * FROM recovery_sessions WHERE event_id = ? AND team_id = ?`,
-      event.id,
-      myTeam.id,
-    );
-    if (recRow && recRow.status === 'PENDING_ANSWER') {
-      const checked = runInTransaction(db, () =>
-        expireRecoverySessionIfNeeded(db, event, recRow, access.userId ?? event.ownerUserId),
-      );
-      if (checked.status === 'PENDING_ANSWER') {
+  if (myTeamId) {
+    const recSnap = await db
+      .collection(COLLECTIONS.recoverySessions)
+      .doc(`${event.id}_${myTeamId}`)
+      .get();
+    if (recSnap.exists && recSnap.data()?.status === 'PENDING_ANSWER') {
+      const checked = await db.runTransaction(async (tx) => {
+        const [rSnap, tSnap] = await Promise.all([
+          tx.get(recSnap.ref),
+          tx.get(db.collection(COLLECTIONS.teams).doc(myTeamId)),
+        ]);
+        if (!rSnap.exists || !rSnap.data()) return null;
+        const sess = mapRecoverySessionDoc(rSnap.data()!, rSnap.id);
+        return applyRecoveryExpirationInTx(
+          db,
+          tx,
+          event,
+          sess,
+          tSnap.data() ?? {},
+          access.userId ?? event.ownerUserId,
+        );
+      });
+      if (checked && checked.status === 'PENDING_ANSWER') {
         activeRecoverySession = {
-          chosenTopic: checked.chosen_topic,
-          chosenIndex: checked.chosen_index,
-          topics: JSON.parse(checked.topics_json) as string[],
+          chosenTopic: checked.chosenTopic,
+          chosenIndex: checked.chosenIndex,
+          topics: checked.topics,
           answerTimeSeconds: Math.max(
             1,
-            Math.ceil((new Date(checked.deadline_at).getTime() - Date.now()) / 1000),
+            Math.ceil((new Date(checked.deadlineAt).getTime() - Date.now()) / 1000),
           ),
           rewardAmount: event.config.recoveryRule.rewardAmount,
-          startedAt: checked.started_at,
-          deadlineAt: checked.deadline_at,
-          question: loadPublicRecoveryQuestion(db, checked.question_id),
+          startedAt: checked.startedAt,
+          deadlineAt: checked.deadlineAt,
+          question: formatPublicRecoveryQuestion(
+            checked.questionId ? questionMap.get(checked.questionId) : undefined,
+            checked.questionId,
+          ),
         };
       }
     }
   }
 
-  const refreshedMyTeam = myTeamId
-    ? queryOne<{ balance: number; recovery_used: number; status: 'ACTIVE' | 'DISQUALIFIED' }>(
-        db,
-        `SELECT balance, recovery_used, status FROM teams WHERE id = ?`,
-        myTeamId,
-      )
-    : undefined;
+  const refreshedTeamSnap = myTeamId
+    ? await db.collection(COLLECTIONS.teams).doc(myTeamId).get()
+    : null;
+  const refreshedMyTeam = refreshedTeamSnap?.data();
 
   const recoveryEligibility = refreshedMyTeam
     ? checkRecoveryEligibility({
         team: {
-          balance: refreshedMyTeam.balance,
-          recoveryUsed: refreshedMyTeam.recovery_used,
-          status: refreshedMyTeam.status,
+          balance: Number(refreshedMyTeam.balance ?? 0),
+          recoveryUsed: Number(refreshedMyTeam.recoveryUsed ?? 0),
+          status: (refreshedMyTeam.status ?? 'ACTIVE') as 'ACTIVE' | 'DISQUALIFIED',
         },
         config: event.config,
         hasCompletedRound: Boolean(completedRound),
       })
     : { eligible: false, reason: 'Join a team to use recovery.' };
 
-  const recentActivities = queryAll(
-    db,
-    `SELECT id, actor_role as actorRole, type, message, created_at as createdAt
-     FROM event_activities WHERE event_id = ? ORDER BY created_at DESC LIMIT 20`,
-    event.id,
-  );
+  const recentActivities = activitiesSnap.docs
+    .map((d) => {
+      const a = d.data()!;
+      return {
+        id: d.id,
+        actorRole: String(a.actorRole ?? ''),
+        type: String(a.type ?? ''),
+        message: String(a.message ?? ''),
+        createdAt: String(a.createdAt ?? ''),
+      };
+    })
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+    .slice(0, 20);
 
-  const recentTransactions = queryAll(
-    db,
-    `SELECT tx.id, tx.team_id as teamId, t.name as teamName, tx.amount, tx.new_balance as newBalance,
-            tx.type, tx.reason, tx.created_at as createdAt
-     FROM transactions tx
-     JOIN teams t ON t.id = tx.team_id
-     WHERE tx.event_id = ? ORDER BY tx.created_at DESC LIMIT 20`,
-    event.id,
-  );
+  const recentTransactions = txSnap.docs
+    .map((d) => {
+      const t = d.data()!;
+      const tid = String(t.teamId ?? '');
+      return {
+        id: d.id,
+        teamId: tid,
+        teamName: teamNameById.get(tid) ?? '',
+        amount: Number(t.amount ?? 0),
+        newBalance: Number(t.newBalance ?? 0),
+        type: String(t.type ?? ''),
+        reason: String(t.reason ?? ''),
+        createdAt: String(t.createdAt ?? ''),
+      };
+    })
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+    .slice(0, 20);
 
-  // Strictly organizer-only question selector & stage console (never sent to teams, spectators, or projector)
-  let organizerQuestionConsole:
-    | {
-        activeStageRound: number;
-        stages: Array<{
-          stageNumber: number;
-          key: string;
-          label: string;
-          openingBid: number;
-          rewardMultiplier: number;
-          answerTimeSeconds: number;
-          totalQuestions: number;
-          completedCount: number;
-          skippedCount: number;
-          remainingCount: number;
-        }>;
-        questions: Array<{
-          id: string;
-          questionNumber: number;
-          stageNumber: number;
-          category: string;
-          difficulty: string;
-          questionType: string;
-          prompt: string;
-          options: string[];
-          correctAnswer: string;
-          images: unknown[];
-          diagramCount: number;
-          usedInRoundId: string | null;
-          skippedAt: string | null;
-          skippedInStage: number | null;
-          status: 'AVAILABLE' | 'COMPLETED' | 'SKIPPED';
-        }>;
-      }
-    | undefined;
-
+  let organizerQuestionConsole;
   if (access.canOperateAuction) {
-    const rawQuestions = queryAll<{
-      id: string;
-      category: string;
-      difficulty: string;
-      questionType: string;
-      prompt: string;
-      optionsJson: string;
-      correctAnswer: string;
-      imagesJson: string;
-      usedInRoundId: string | null;
-      skippedAt: string | null;
-      skippedInStage: number | null;
-    }>(
-      db,
-      `SELECT id, category, difficulty, question_type as questionType, prompt,
-              options_json as optionsJson, correct_answer as correctAnswer,
-              images_json as imagesJson, used_in_round_id as usedInRoundId,
-              skipped_at as skippedAt, skipped_in_stage as skippedInStage
-       FROM questions
-       WHERE event_id = ? AND is_recovery_pool = 0
-       ORDER BY created_at ASC`,
-      event.id,
-    );
+    const rawQuestions = questionsSnap.docs
+      .filter((d) => !d.data()?.isRecoveryPool)
+      .map((d) => ({ id: d.id, data: d.data()! }))
+      .sort((a, b) => String(a.data.createdAt ?? '').localeCompare(String(b.data.createdAt ?? '')));
 
     const perStageCounters = new Map<number, number>();
-    const questions = rawQuestions.map((q) => {
+    const questions = rawQuestions.map(({ id: qId, data: q }) => {
+      const diff = String(q.difficulty ?? '');
       const stageIdx = event.config.levels.findIndex(
-        (l) => l.key.toUpperCase() === q.difficulty.toUpperCase(),
+        (l) => l.key.toUpperCase() === diff.toUpperCase(),
       );
       const stageNumber = stageIdx >= 0 ? stageIdx + 1 : 1;
       const num = (perStageCounters.get(stageNumber) ?? 0) + 1;
       perStageCounters.set(stageNumber, num);
-      const imgs = JSON.parse(q.imagesJson || '[]') as unknown[];
-      const status: 'AVAILABLE' | 'COMPLETED' | 'SKIPPED' = q.usedInRoundId
+      const rawImgs = q.images ?? q.images_json;
+      const imgs = (Array.isArray(rawImgs) ? rawImgs : rawImgs ? JSON.parse(String(rawImgs)) : []) as unknown[];
+      const rawOpts = q.options ?? q.options_json;
+      const options = (
+        Array.isArray(rawOpts) ? rawOpts : rawOpts ? JSON.parse(String(rawOpts)) : []
+      ) as string[];
+      const usedInRoundId = (q.usedInRoundId ?? null) as string | null;
+      const skippedAt = (q.skippedAt ?? null) as string | null;
+      const status: 'AVAILABLE' | 'COMPLETED' | 'SKIPPED' = usedInRoundId
         ? 'COMPLETED'
-        : q.skippedAt
+        : skippedAt
           ? 'SKIPPED'
           : 'AVAILABLE';
       return {
-        id: q.id,
+        id: qId,
         questionNumber: num,
         stageNumber,
-        category: q.category,
-        difficulty: q.difficulty,
-        questionType: q.questionType || 'MCQ',
-        prompt: q.prompt,
-        options: JSON.parse(q.optionsJson || '[]') as string[],
-        correctAnswer: q.correctAnswer,
+        category: String(q.category ?? ''),
+        difficulty: diff,
+        questionType: String(q.questionType ?? 'MCQ'),
+        prompt: String(q.prompt ?? ''),
+        options,
+        correctAnswer: String(q.correctAnswer ?? ''),
         images: imgs,
         diagramCount: imgs.length,
-        usedInRoundId: q.usedInRoundId,
-        skippedAt: q.skippedAt,
-        skippedInStage: q.skippedInStage,
+        usedInRoundId,
+        skippedAt,
+        skippedInStage: (q.skippedInStage ?? null) as number | null,
         status,
       };
     });
@@ -2246,66 +2596,79 @@ export function getFilteredLiveState(
   };
 }
 
-export function processAllExpiredDeadlines(
-  db: DatabaseSync,
-  onProcessed?: (eventId: string) => void,
+export async function processAllExpiredDeadlines(
+  db: FirestoreDb,
+  onProcessed?: (eventId: string) => void | Promise<void>,
 ) {
   const nowIso = new Date().toISOString();
-  const expiredEvents = queryAll<{ id: string }>(
-    db,
-    `SELECT DISTINCT event_id as id
-     FROM auction_rounds
-     WHERE (status IN ('FIRST_BIDDER_ANSWERING', 'SECOND_BIDDER_ANSWERING')
-            AND attempt_deadline_at IS NOT NULL
-            AND attempt_deadline_at < ?)
-        OR (status = 'BIDDING_OPEN'
-            AND bidding_deadline_at IS NOT NULL
-            AND bidding_deadline_at < ?)`,
-    nowIso,
-    nowIso,
-  );
+  const [ansRoundsSnap, bidRoundsSnap] = await Promise.all([
+    db
+      .collection(COLLECTIONS.auctionRounds)
+      .where('status', 'in', ['FIRST_BIDDER_ANSWERING', 'SECOND_BIDDER_ANSWERING'])
+      .get(),
+    db.collection(COLLECTIONS.auctionRounds).where('status', '==', 'BIDDING_OPEN').get(),
+  ]);
 
-  for (const row of expiredEvents) {
-    const evtRow = queryOne<Record<string, unknown>>(
-      db,
-      `SELECT e.*, o.name as organization_name FROM events e JOIN organizations o ON o.id = e.organization_id WHERE e.id = ?`,
-      row.id,
-    );
-    if (!evtRow) continue;
-    const evt: EventRecord = {
-      id: String(evtRow.id),
-      organizationId: String(evtRow.organization_id),
-      organizationName: evtRow.organization_name ? String(evtRow.organization_name) : undefined,
-      ownerUserId: String(evtRow.owner_user_id),
-      templateId: String(evtRow.template_id),
-      name: String(evtRow.name),
-      subtitle: evtRow.subtitle ? String(evtRow.subtitle) : null,
-      tagline: evtRow.tagline ? String(evtRow.tagline) : null,
-      description: String(evtRow.description),
-      category: String(evtRow.category),
-      mode: evtRow.mode as EventRecord['mode'],
-      venue: evtRow.venue ? String(evtRow.venue) : null,
-      startsAt: String(evtRow.starts_at),
-      endsAt: evtRow.ends_at ? String(evtRow.ends_at) : null,
-      registrationDeadline: evtRow.registration_deadline ? String(evtRow.registration_deadline) : null,
-      status: evtRow.status as EventRecord['status'],
-      visibility: evtRow.visibility as EventRecord['visibility'],
-      inviteCode: String(evtRow.invite_code),
-      themeColor: String(evtRow.theme_color),
-      logoUrl: evtRow.logo_url ? String(evtRow.logo_url) : null,
-      bannerUrl: evtRow.banner_url ? String(evtRow.banner_url) : null,
-      offlineModeActive: Boolean(evtRow.offline_mode_active),
-      config: JSON.parse(String(evtRow.config_json)),
-      createdAt: String(evtRow.created_at),
-      updatedAt: String(evtRow.updated_at),
-    };
-    const bidRes = processExpiredBiddingDeadline(db, evt);
-    if (bidRes.processed && onProcessed) {
-      onProcessed(evt.id);
+  const expiredEventIds = new Set<string>();
+  for (const doc of ansRoundsSnap.docs) {
+    const d = doc.data();
+    if (d?.attemptDeadlineAt && String(d.attemptDeadlineAt) < nowIso && d.eventId) {
+      expiredEventIds.add(String(d.eventId));
     }
-    const res = processExpiredAnswerDeadline(db, evt);
-    if (res.processed && onProcessed) {
-      onProcessed(evt.id);
+  }
+  for (const doc of bidRoundsSnap.docs) {
+    const d = doc.data();
+    if (d?.biddingDeadlineAt && String(d.biddingDeadlineAt) < nowIso && d.eventId) {
+      expiredEventIds.add(String(d.eventId));
+    }
+  }
+
+  for (const eventId of expiredEventIds) {
+    const evSnap = await db.collection(COLLECTIONS.events).doc(eventId).get();
+    const evData = evSnap.data();
+    if (!evSnap.exists || !evData) continue;
+
+    let orgName = evData.organizationName as string | undefined;
+    if (!orgName && typeof evData.organizationId === 'string') {
+      const orgSnap = await db.collection(COLLECTIONS.organizations).doc(evData.organizationId).get();
+      orgName = orgSnap.data()?.name as string | undefined;
+    }
+
+    const evt: EventRecord = {
+      id: evSnap.id,
+      organizationId: String(evData.organizationId ?? ''),
+      organizationName: orgName,
+      ownerUserId: String(evData.ownerUserId ?? ''),
+      templateId: String(evData.templateId ?? ''),
+      name: String(evData.name ?? ''),
+      subtitle: (evData.subtitle ?? null) as string | null,
+      tagline: (evData.tagline ?? null) as string | null,
+      description: String(evData.description ?? ''),
+      category: String(evData.category ?? ''),
+      mode: (evData.mode ?? 'HYBRID') as EventRecord['mode'],
+      venue: (evData.venue ?? null) as string | null,
+      startsAt: String(evData.startsAt ?? ''),
+      endsAt: (evData.endsAt ?? null) as string | null,
+      registrationDeadline: (evData.registrationDeadline ?? null) as string | null,
+      status: (evData.status ?? 'LIVE') as EventRecord['status'],
+      visibility: (evData.visibility ?? 'PUBLIC') as EventRecord['visibility'],
+      inviteCode: String(evData.inviteCode ?? ''),
+      themeColor: String(evData.themeColor ?? '#43D9C5'),
+      logoUrl: (evData.logoUrl ?? null) as string | null,
+      bannerUrl: (evData.bannerUrl ?? null) as string | null,
+      offlineModeActive: Boolean(evData.offlineModeActive),
+      config: evData.config as EventRecord['config'],
+      createdAt: String(evData.createdAt ?? ''),
+      updatedAt: String(evData.updatedAt ?? ''),
+    };
+
+    const bidRes = await processExpiredBiddingDeadline(db, evt);
+    if (bidRes.processed && onProcessed) {
+      await onProcessed(evt.id);
+    }
+    const ansRes = await processExpiredAnswerDeadline(db, evt);
+    if (ansRes.processed && onProcessed) {
+      await onProcessed(evt.id);
     }
   }
 }

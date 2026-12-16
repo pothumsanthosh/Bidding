@@ -3,13 +3,24 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "main": "dist/index.js",
+  "main": "lib/index.mjs",
+  "engines": {
+    "node": "22"
+  },
   "scripts": {
-    "build": "tsc"
+    "build": "esbuild src/index.ts --bundle --platform=node --target=node22 --format=esm --outfile=lib/index.mjs --external:firebase-admin --external:firebase-functions --external:express --external:cors --external:zod --external:cloudinary",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
-    "@auction-hub/shared": "*",
-    "firebase-admin": "^13.0.0",
-    "firebase-functions": "^6.0.0"
+    "cloudinary": "^2.12.0",
+    "cors": "^2.8.5",
+    "express": "^4.21.2",
+    "firebase-admin": "^13.6.0",
+    "firebase-functions": "^6.0.0",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.0",
+    "typescript": "^5.8.2"
   }
 }

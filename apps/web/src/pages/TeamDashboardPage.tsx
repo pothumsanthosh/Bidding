@@ -1,8 +1,9 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import { Coins, Copy, Radio, Send, Users } from 'lucide-react';
 import type { CreditTransaction, EventRecord, Team } from '@auction-hub/shared';
 import { apiRequest } from '../lib/api';
+import { subscribeToEventSync } from '../lib/eventSync';
 import { getPortalPrefix } from '../lib/portal';
 import { useAuth } from '../context/AuthContext';
 import { AppShell } from '../components/layout/AppShell';
@@ -37,21 +38,26 @@ export function TeamDashboardPage() {
   const [inviteEmail, setInviteEmail] = useState('');
   const [error, setError] = useState<string | null>(null);
 
-  const load = () => {
+  const load = useCallback(() => {
     if (!eventId) return;
     apiRequest<MyTeamResponse>(`/api/events/${eventId}/teams/my-team`)
       .then(setData)
       .catch((err) => setError(err instanceof Error ? err.message : 'Unable to load team'));
-  };
+  }, [eventId]);
 
   useEffect(() => {
     load();
     if (!eventId) return;
-    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const ws = new WebSocket(`${protocol}//${window.location.host}/ws?eventId=${eventId}`);
-    ws.onmessage = () => load();
-    return () => ws.close();
-  }, [eventId]);
+    const timer = window.setInterval(() => load(), 10000);
+    const unsubscribe = subscribeToEventSync({
+      eventId,
+      onSync: () => load(),
+    });
+    return () => {
+      window.clearInterval(timer);
+      unsubscribe();
+    };
+  }, [eventId, load]);
 
   const handleInvite = async (e: React.FormEvent) => {
     e.preventDefault();

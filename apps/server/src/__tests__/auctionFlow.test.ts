@@ -1,6 +1,6 @@
 import http from 'node:http';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { createDatabase } from '../db/schema.js';
+import { createMemoryFirestore } from '../db/memoryFirestore.js';
 import { seedInitialData } from '../db/seed.js';
 import { createApp } from '../app.js';
 
@@ -17,8 +17,8 @@ describe('Phase 6 & 7 — Configurable Auction Engine & Electronic Auction Templ
   let gammaId: string;
 
   beforeAll(async () => {
-    const db = createDatabase(':memory:');
-    seedInitialData(db);
+    const db = createMemoryFirestore();
+    await seedInitialData(db);
     const app = createApp({ db, jwtSecret: 'test-secret-auction' });
     server = http.createServer(app);
     await new Promise<void>((resolve) => {

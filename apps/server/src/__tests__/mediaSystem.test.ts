@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { ELECTRONIC_AUCTION_CONFIG } from '@auction-hub/shared';
-import { createDatabase } from '../db/schema.js';
+import { createMemoryFirestore, type MemoryFirestore } from '../db/memoryFirestore.js';
 import { seedInitialData } from '../db/seed.js';
 import { createApp } from '../app.js';
 
@@ -27,9 +27,7 @@ function makeSyntheticPng(width: number, height: number): Buffer {
 describe('Complete Image & Media Management System', () => {
   let tmpRoot: string;
   let mediaDir: string;
-  let dbPath: string;
-  let db: ReturnType<typeof createDatabase>;
-  let dbRestart: ReturnType<typeof createDatabase> | null = null;
+  let db: MemoryFirestore;
   let server: http.Server;
   let baseUrl: string;
   let creatorToken: string;
@@ -41,10 +39,9 @@ describe('Complete Image & Media Management System', () => {
   beforeAll(async () => {
     tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ah-media-test-'));
     mediaDir = path.join(tmpRoot, 'media');
-    dbPath = path.join(tmpRoot, 'test.sqlite');
 
-    db = createDatabase(dbPath);
-    seedInitialData(db);
+    db = createMemoryFirestore(mediaDir);
+    await seedInitialData(db, mediaDir);
     const app = createApp({ db, jwtSecret: 'test-secret-media', mediaDir });
     server = http.createServer(app);
     await new Promise<void>((resolve) => {
@@ -84,16 +81,6 @@ describe('Complete Image & Media Management System', () => {
 
   afterAll(async () => {
     await new Promise<void>((resolve) => server.close(() => resolve()));
-    try {
-      db.close();
-    } catch {
-      // ignore if already closed
-    }
-    try {
-      dbRestart?.close();
-    } catch {
-      // ignore
-    }
     try {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     } catch {
@@ -326,11 +313,9 @@ describe('Complete Image & Media Management System', () => {
     });
     expect(ansRes.status).toBe(200);
 
-    // Simulated server restart: open fresh SQLite connection + new Express app using same mediaDir
+    // Simulated server cold-start: new Express app bound to same Firestore + mediaDir
     await new Promise<void>((resolve) => server.close(() => resolve()));
-    db.close();
-    dbRestart = createDatabase(dbPath);
-    const appRestart = createApp({ db: dbRestart, jwtSecret: 'test-secret-media', mediaDir });
+    const appRestart = createApp({ db, jwtSecret: 'test-secret-media', mediaDir });
     server = http.createServer(appRestart);
     await new Promise<void>((resolve) => {
       server.listen(0, '127.0.0.1', () => {

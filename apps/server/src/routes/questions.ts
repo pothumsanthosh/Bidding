@@ -1,10 +1,14 @@
 import crypto from 'node:crypto';
 import { Router } from 'express';
-import type { DatabaseSync } from 'node:sqlite';
 import { createQuestionSchema } from '@auction-hub/shared';
 import { z } from 'zod';
-import { queryAll, queryOne, runInTransaction } from '../db/schema.js';
-import { requireAuth, type AuthenticatedRequest } from '../middleware/auth.js';
+import {
+  COLLECTIONS,
+  commitChunkedBatch,
+  type FirestoreDb,
+  type FirestoreDocRef,
+} from '../db/firestoreTypes.js';
+import { asyncHandler, requireAuth, type AuthenticatedRequest } from '../middleware/auth.js';
 import { getEventAccess } from '../middleware/eventAccess.js';
 import { insertElectronicAuction40Pack } from '../data/electronicAuction40.js';
 import { logEventActivity } from './events.js';
@@ -13,183 +17,208 @@ const bulkImportSchema = z.object({
   questions: z.array(createQuestionSchema).min(1).max(200),
 });
 
-export function createQuestionsRouter(db: DatabaseSync, mediaDir?: string) {
+async function bindQuestionMedia(
+  db: FirestoreDb,
+  eventId: string,
+  questionId: string,
+  userId: string,
+  images: Array<{ id?: string }> = [],
+) {
+  await Promise.all(
+    images
+      .filter((img) => typeof img.id === 'string' && img.id)
+      .map(async (img) => {
+        const ref = db.collection(COLLECTIONS.mediaAssets).doc(img.id!);
+        const snap = await ref.get();
+        if (snap.exists && snap.data()?.ownerUserId === userId) {
+          await ref.update({ eventId, questionId });
+        }
+      }),
+  );
+}
+
+export function createQuestionsRouter(db: FirestoreDb, mediaDir?: string) {
   const router = Router({ mergeParams: true });
 
-  router.get('/', requireAuth, (req: AuthenticatedRequest, res) => {
-    const eventId = String(req.params.eventId);
-    const access = getEventAccess(db, eventId, req.user);
-    if (!access) {
-      res.status(404).json({ error: 'Event not found.' });
-      return;
-    }
-    if (!access.hasPermission('event:manage_questions')) {
-      res.status(403).json({
-        error: 'Question bank access is restricted to event organizers and authorized question admins.',
-      });
-      return;
-    }
+  router.get(
+    '/',
+    requireAuth,
+    asyncHandler(async (req: AuthenticatedRequest, res) => {
+      const eventId = String(req.params.eventId);
+      const access = await getEventAccess(db, eventId, req.user);
+      if (!access) {
+        res.status(404).json({ error: 'Event not found.' });
+        return;
+      }
+      if (!access.hasPermission('event:manage_questions')) {
+        res.status(403).json({
+          error: 'Question bank access is restricted to event organizers and authorized question admins.',
+        });
+        return;
+      }
 
-    const rows = queryAll<{
-      id: string;
-      eventId: string;
-      category: string;
-      difficulty: string;
-      questionType: string;
-      prompt: string;
-      optionsJson: string;
-      correctAnswer: string;
-      explanation: string | null;
-      imagesJson: string;
-      usedInRoundId: string | null;
-      skippedAt: string | null;
-      skippedInStage: number | null;
-      isRecoveryPool: number;
-      createdAt: string;
-    }>(
-      db,
-      `SELECT id, event_id as eventId, category, difficulty, question_type as questionType, prompt,
-              options_json as optionsJson, correct_answer as correctAnswer, explanation,
-              images_json as imagesJson, used_in_round_id as usedInRoundId,
-              skipped_at as skippedAt, skipped_in_stage as skippedInStage,
-              is_recovery_pool as isRecoveryPool, created_at as createdAt
-       FROM questions WHERE event_id = ? ORDER BY created_at DESC`,
-      eventId,
-    );
+      const snap = await db
+        .collection(COLLECTIONS.questions)
+        .where('eventId', '==', eventId)
+        .get();
 
-    res.json({
-      questions: rows.map((r) => ({
-        id: r.id,
-        eventId: r.eventId,
-        category: r.category,
-        difficulty: r.difficulty,
-        questionType: (r.questionType || 'MCQ') as 'MCQ' | 'NUMERICAL' | 'DESCRIPTIVE',
-        prompt: r.prompt,
-        options: JSON.parse(r.optionsJson || '[]') as string[],
-        correctAnswer: r.correctAnswer,
-        explanation: r.explanation,
-        images: JSON.parse(r.imagesJson || '[]'),
-        usedInRoundId: r.usedInRoundId,
-        skippedAt: r.skippedAt ?? null,
-        skippedInStage: r.skippedInStage ?? null,
-        isRecoveryPool: Boolean(r.isRecoveryPool),
-        createdAt: r.createdAt,
-      })),
-    });
-  });
+      const questions = snap.docs
+        .map((doc) => {
+          const r = doc.data()!;
+          const rawOpts = r.options ?? r.options_json;
+          const options = (
+            Array.isArray(rawOpts) ? rawOpts : rawOpts ? JSON.parse(String(rawOpts)) : []
+          ) as string[];
+          const rawImgs = r.images ?? r.images_json;
+          const images = Array.isArray(rawImgs)
+            ? rawImgs
+            : rawImgs
+              ? JSON.parse(String(rawImgs))
+              : [];
 
-  router.post('/', requireAuth, (req: AuthenticatedRequest, res) => {
-    const eventId = String(req.params.eventId);
-    const access = getEventAccess(db, eventId, req.user);
-    if (!access) {
-      res.status(404).json({ error: 'Event not found.' });
-      return;
-    }
-    if (!access.hasPermission('event:manage_questions')) {
-      res.status(403).json({ error: 'Unauthorized to manage questions.' });
-      return;
-    }
+          return {
+            id: doc.id,
+            eventId: String(r.eventId ?? eventId),
+            category: String(r.category ?? ''),
+            difficulty: String(r.difficulty ?? 'MEDIUM'),
+            questionType: (r.questionType || r.question_type || 'MCQ') as
+              | 'MCQ'
+              | 'NUMERICAL'
+              | 'DESCRIPTIVE',
+            prompt: String(r.prompt ?? ''),
+            options,
+            correctAnswer: String(r.correctAnswer ?? r.correct_answer ?? ''),
+            explanation: (r.explanation ?? null) as string | null,
+            images,
+            usedInRoundId: (r.usedInRoundId ?? r.used_in_round_id ?? null) as string | null,
+            skippedAt: (r.skippedAt ?? r.skipped_at ?? null) as string | null,
+            skippedInStage: (r.skippedInStage ?? r.skipped_in_stage ?? null) as number | null,
+            isRecoveryPool: Boolean(r.isRecoveryPool ?? r.is_recovery_pool),
+            createdAt: String(r.createdAt ?? r.created_at ?? ''),
+          };
+        })
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
 
-    const parsed = createQuestionSchema.safeParse(req.body);
-    if (!parsed.success) {
-      res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid question payload.' });
-      return;
-    }
+      res.json({ questions });
+    }),
+  );
 
-    const id = `q_${crypto.randomUUID()}`;
-    const now = new Date().toISOString();
-    const d = parsed.data;
+  router.post(
+    '/',
+    requireAuth,
+    asyncHandler(async (req: AuthenticatedRequest, res) => {
+      const eventId = String(req.params.eventId);
+      const access = await getEventAccess(db, eventId, req.user);
+      if (!access) {
+        res.status(404).json({ error: 'Event not found.' });
+        return;
+      }
+      if (!access.hasPermission('event:manage_questions')) {
+        res.status(403).json({ error: 'Unauthorized to manage questions.' });
+        return;
+      }
 
-    db.prepare(
-      `INSERT INTO questions (
-        id, event_id, category, difficulty, question_type, prompt, options_json,
-        correct_answer, explanation, images_json, is_recovery_pool, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    ).run(
-      id,
-      eventId,
-      d.category,
-      d.difficulty,
-      d.questionType,
-      d.prompt,
-      JSON.stringify(d.options),
-      d.correctAnswer,
-      d.explanation ?? null,
-      JSON.stringify(d.images ?? []),
-      d.isRecoveryPool ? 1 : 0,
-      now,
-    );
+      const parsed = createQuestionSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid question payload.' });
+        return;
+      }
 
-    for (const img of d.images ?? []) {
-      db.prepare(
-        `UPDATE media_assets SET event_id = ?, question_id = ? WHERE id = ? AND owner_user_id = ?`,
-      ).run(eventId, id, img.id, req.user!.id);
-    }
+      const id = `q_${crypto.randomUUID()}`;
+      const now = new Date().toISOString();
+      const d = parsed.data;
 
-    logEventActivity(
-      db,
-      eventId,
-      req.user!.id,
-      access.role ?? 'EVENT_ADMIN',
-      'QUESTION_CREATED',
-      `Added ${d.difficulty} question in ${d.category}.`,
-    );
-
-    res.status(201).json({
-      question: {
+      await db.collection(COLLECTIONS.questions).doc(id).set({
         id,
         eventId,
-        ...d,
+        category: d.category,
+        difficulty: d.difficulty,
+        questionType: d.questionType,
+        prompt: d.prompt,
+        options: d.options,
+        correctAnswer: d.correctAnswer,
+        explanation: d.explanation ?? null,
+        images: d.images ?? [],
         usedInRoundId: null,
+        skippedAt: null,
+        skippedInStage: null,
+        isRecoveryPool: Boolean(d.isRecoveryPool),
         createdAt: now,
-      },
-    });
-  });
+      });
 
-  router.post('/bulk', requireAuth, (req: AuthenticatedRequest, res) => {
-    const eventId = String(req.params.eventId);
-    const access = getEventAccess(db, eventId, req.user);
-    if (!access) {
-      res.status(404).json({ error: 'Event not found.' });
-      return;
-    }
-    if (!access.hasPermission('event:manage_questions')) {
-      res.status(403).json({ error: 'Unauthorized to import questions.' });
-      return;
-    }
+      await bindQuestionMedia(db, eventId, id, req.user!.id, d.images ?? []);
 
-    const parsed = bulkImportSchema.safeParse(req.body);
-    if (!parsed.success) {
-      res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid bulk payload.' });
-      return;
-    }
-
-    const now = new Date().toISOString();
-    runInTransaction(db, () => {
-      const stmt = db.prepare(
-        `INSERT INTO questions (
-          id, event_id, category, difficulty, question_type, prompt, options_json,
-          correct_answer, explanation, images_json, is_recovery_pool, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      await logEventActivity(
+        db,
+        eventId,
+        req.user!.id,
+        access.role ?? 'EVENT_ADMIN',
+        'QUESTION_CREATED',
+        `Added ${d.difficulty} question in ${d.category}.`,
       );
+
+      res.status(201).json({
+        question: {
+          id,
+          eventId,
+          ...d,
+          usedInRoundId: null,
+          createdAt: now,
+        },
+      });
+    }),
+  );
+
+  router.post(
+    '/bulk',
+    requireAuth,
+    asyncHandler(async (req: AuthenticatedRequest, res) => {
+      const eventId = String(req.params.eventId);
+      const access = await getEventAccess(db, eventId, req.user);
+      if (!access) {
+        res.status(404).json({ error: 'Event not found.' });
+        return;
+      }
+      if (!access.hasPermission('event:manage_questions')) {
+        res.status(403).json({ error: 'Unauthorized to import questions.' });
+        return;
+      }
+
+      const parsed = bulkImportSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid bulk payload.' });
+        return;
+      }
+
+      const now = new Date().toISOString();
+      const ops: Array<{ kind: 'set'; ref: FirestoreDocRef; data: Record<string, unknown> }> = [];
       for (const q of parsed.data.questions) {
         const qId = `q_${crypto.randomUUID()}`;
-        stmt.run(
-          qId,
-          eventId,
-          q.category,
-          q.difficulty,
-          q.questionType,
-          q.prompt,
-          JSON.stringify(q.options),
-          q.correctAnswer,
-          q.explanation ?? null,
-          JSON.stringify(q.images ?? []),
-          q.isRecoveryPool ? 1 : 0,
-          now,
-        );
+        ops.push({
+          kind: 'set',
+          ref: db.collection(COLLECTIONS.questions).doc(qId),
+          data: {
+            id: qId,
+            eventId,
+            category: q.category,
+            difficulty: q.difficulty,
+            questionType: q.questionType,
+            prompt: q.prompt,
+            options: q.options,
+            correctAnswer: q.correctAnswer,
+            explanation: q.explanation ?? null,
+            images: q.images ?? [],
+            usedInRoundId: null,
+            skippedAt: null,
+            skippedInStage: null,
+            isRecoveryPool: Boolean(q.isRecoveryPool),
+            createdAt: now,
+          },
+        });
       }
-      logEventActivity(
+      await commitChunkedBatch(db, ops);
+
+      await logEventActivity(
         db,
         eventId,
         req.user!.id,
@@ -197,41 +226,46 @@ export function createQuestionsRouter(db: DatabaseSync, mediaDir?: string) {
         'QUESTIONS_IMPORTED',
         `Imported ${parsed.data.questions.length} questions into Question Bank.`,
       );
-    });
 
-    res.status(201).json({ ok: true, count: parsed.data.questions.length });
-  });
+      res.status(201).json({ ok: true, count: parsed.data.questions.length });
+    }),
+  );
 
-  router.post('/import-electronic-pack', requireAuth, (req: AuthenticatedRequest, res) => {
-    const eventId = String(req.params.eventId);
-    const access = getEventAccess(db, eventId, req.user);
-    if (!access) {
-      res.status(404).json({ error: 'Event not found.' });
-      return;
-    }
-    if (!access.hasPermission('event:manage_questions')) {
-      res.status(403).json({ error: 'Unauthorized to import questions.' });
-      return;
-    }
-
-    const result = runInTransaction(db, () => {
-      const existingCount = (
-        db
-          .prepare(`SELECT COUNT(*) as cnt FROM questions WHERE event_id = ? AND is_recovery_pool = 0`)
-          .get(eventId) as { cnt: number }
-      ).cnt;
-      if (existingCount >= 40) {
-        return { insertedCount: 0, alreadyPopulated: true };
+  router.post(
+    '/import-electronic-pack',
+    requireAuth,
+    asyncHandler(async (req: AuthenticatedRequest, res) => {
+      const eventId = String(req.params.eventId);
+      const access = await getEventAccess(db, eventId, req.user);
+      if (!access) {
+        res.status(404).json({ error: 'Event not found.' });
+        return;
       }
-      const inserted = insertElectronicAuction40Pack(db, {
+      if (!access.hasPermission('event:manage_questions')) {
+        res.status(403).json({ error: 'Unauthorized to import questions.' });
+        return;
+      }
+
+      const qSnap = await db
+        .collection(COLLECTIONS.questions)
+        .where('eventId', '==', eventId)
+        .get();
+      const existingCount = qSnap.docs.filter((d) => !d.data()?.isRecoveryPool).length;
+      if (existingCount >= 40) {
+        res.status(201).json({ ok: true, insertedCount: 0, alreadyPopulated: true });
+        return;
+      }
+
+      const inserted = await insertElectronicAuction40Pack(db, {
         eventId,
         ownerUserId: req.user!.id,
         mediaDir,
         useFixedQuestionIds: false,
         includeRecoveryPool: true,
       });
+
       if (inserted.insertedCount > 0) {
-        logEventActivity(
+        await logEventActivity(
           db,
           eventId,
           req.user!.id,
@@ -240,105 +274,95 @@ export function createQuestionsRouter(db: DatabaseSync, mediaDir?: string) {
           `Imported official 40-question Electronic Auction ECE pack (${inserted.insertedCount} questions + technical diagrams).`,
         );
       }
-      return { insertedCount: inserted.insertedCount, alreadyPopulated: false };
-    });
 
-    res.status(201).json({ ok: true, ...result });
-  });
+      res.status(201).json({ ok: true, insertedCount: inserted.insertedCount, alreadyPopulated: false });
+    }),
+  );
 
-  router.patch('/:questionId', requireAuth, (req: AuthenticatedRequest, res) => {
-    const eventId = String(req.params.eventId);
-    const questionId = String(req.params.questionId);
-    const access = getEventAccess(db, eventId, req.user);
-    if (!access) {
-      res.status(404).json({ error: 'Event not found.' });
-      return;
-    }
-    if (!access.hasPermission('event:manage_questions')) {
-      res.status(403).json({ error: 'Unauthorized to edit questions.' });
-      return;
-    }
+  router.patch(
+    '/:questionId',
+    requireAuth,
+    asyncHandler(async (req: AuthenticatedRequest, res) => {
+      const eventId = String(req.params.eventId);
+      const questionId = String(req.params.questionId);
+      const access = await getEventAccess(db, eventId, req.user);
+      if (!access) {
+        res.status(404).json({ error: 'Event not found.' });
+        return;
+      }
+      if (!access.hasPermission('event:manage_questions')) {
+        res.status(403).json({ error: 'Unauthorized to edit questions.' });
+        return;
+      }
 
-    const existing = queryOne<{ id: string; used_in_round_id: string | null }>(
-      db,
-      `SELECT id, used_in_round_id FROM questions WHERE id = ? AND event_id = ?`,
-      questionId,
-      eventId,
-    );
-    if (!existing) {
-      res.status(404).json({ error: 'Question not found.' });
-      return;
-    }
-    if (existing.used_in_round_id) {
-      res.status(400).json({ error: 'Used auction questions cannot be modified after play.' });
-      return;
-    }
+      const qRef = db.collection(COLLECTIONS.questions).doc(questionId);
+      const qSnap = await qRef.get();
+      const existing = qSnap.data();
+      if (!qSnap.exists || !existing || existing.eventId !== eventId) {
+        res.status(404).json({ error: 'Question not found.' });
+        return;
+      }
+      if (existing.usedInRoundId) {
+        res.status(400).json({ error: 'Used auction questions cannot be modified after play.' });
+        return;
+      }
 
-    const parsed = createQuestionSchema.safeParse(req.body);
-    if (!parsed.success) {
-      res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid question data.' });
-      return;
-    }
+      const parsed = createQuestionSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid question data.' });
+        return;
+      }
 
-    const d = parsed.data;
-    db.prepare(
-      `UPDATE questions
-       SET category = ?, difficulty = ?, question_type = ?, prompt = ?, options_json = ?,
-           correct_answer = ?, explanation = ?, images_json = ?, is_recovery_pool = ?
-       WHERE id = ?`,
-    ).run(
-      d.category,
-      d.difficulty,
-      d.questionType,
-      d.prompt,
-      JSON.stringify(d.options),
-      d.correctAnswer,
-      d.explanation ?? null,
-      JSON.stringify(d.images ?? []),
-      d.isRecoveryPool ? 1 : 0,
-      questionId,
-    );
+      const d = parsed.data;
+      await qRef.update({
+        category: d.category,
+        difficulty: d.difficulty,
+        questionType: d.questionType,
+        prompt: d.prompt,
+        options: d.options,
+        correctAnswer: d.correctAnswer,
+        explanation: d.explanation ?? null,
+        images: d.images ?? [],
+        isRecoveryPool: Boolean(d.isRecoveryPool),
+      });
 
-    for (const img of d.images ?? []) {
-      db.prepare(
-        `UPDATE media_assets SET event_id = ?, question_id = ? WHERE id = ? AND owner_user_id = ?`,
-      ).run(eventId, questionId, img.id, req.user!.id);
-    }
+      await bindQuestionMedia(db, eventId, questionId, req.user!.id, d.images ?? []);
+      res.json({ ok: true });
+    }),
+  );
 
-    res.json({ ok: true });
-  });
+  router.delete(
+    '/:questionId',
+    requireAuth,
+    asyncHandler(async (req: AuthenticatedRequest, res) => {
+      const eventId = String(req.params.eventId);
+      const questionId = String(req.params.questionId);
+      const access = await getEventAccess(db, eventId, req.user);
+      if (!access) {
+        res.status(404).json({ error: 'Event not found.' });
+        return;
+      }
+      if (!access.hasPermission('event:manage_questions')) {
+        res.status(403).json({ error: 'Unauthorized to delete questions.' });
+        return;
+      }
 
-  router.delete('/:questionId', requireAuth, (req: AuthenticatedRequest, res) => {
-    const eventId = String(req.params.eventId);
-    const questionId = String(req.params.questionId);
-    const access = getEventAccess(db, eventId, req.user);
-    if (!access) {
-      res.status(404).json({ error: 'Event not found.' });
-      return;
-    }
-    if (!access.hasPermission('event:manage_questions')) {
-      res.status(403).json({ error: 'Unauthorized to delete questions.' });
-      return;
-    }
+      const qRef = db.collection(COLLECTIONS.questions).doc(questionId);
+      const qSnap = await qRef.get();
+      const qData = qSnap.data();
+      if (!qSnap.exists || !qData || qData.eventId !== eventId) {
+        res.status(404).json({ error: 'Question not found.' });
+        return;
+      }
+      if (qData.usedInRoundId) {
+        res.status(400).json({ error: 'Cannot delete a question already used in a completed round.' });
+        return;
+      }
 
-    const q = queryOne<{ id: string; used_in_round_id: string | null }>(
-      db,
-      `SELECT id, used_in_round_id FROM questions WHERE id = ? AND event_id = ?`,
-      questionId,
-      eventId,
-    );
-    if (!q) {
-      res.status(404).json({ error: 'Question not found.' });
-      return;
-    }
-    if (q.used_in_round_id) {
-      res.status(400).json({ error: 'Cannot delete a question already used in a completed round.' });
-      return;
-    }
-
-    db.prepare(`DELETE FROM questions WHERE id = ?`).run(questionId);
-    res.json({ ok: true });
-  });
+      await qRef.delete();
+      res.json({ ok: true });
+    }),
+  );
 
   return router;
 }

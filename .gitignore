@@ -4,6 +4,8 @@ node_modules/
 # Build outputs
 dist/
 build/
+firebase/functions/lib/
+.firebase/
 coverage/
 *.tsbuildinfo
 .vite/

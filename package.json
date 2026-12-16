@@ -16,7 +16,8 @@
     "test:watch": "vitest",
     "typecheck": "npm --workspace=packages/shared run typecheck && npm --workspace=apps/server run typecheck && npm --workspace=apps/web run typecheck",
     "init:creator": "npm --workspace=apps/server run init:creator --",
-    "migrate:media": "npm --workspace=apps/server run migrate:media --"
+    "migrate:media": "npm --workspace=apps/server run migrate:media --",
+    "migrate:firestore": "npm --workspace=apps/server run migrate:firestore --"
   },
   "devDependencies": {
     "concurrently": "^9.1.2",

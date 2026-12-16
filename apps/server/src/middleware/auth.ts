@@ -1,47 +1,61 @@
-import type { NextFunction, Request, Response } from 'express';
-import type { DatabaseSync } from 'node:sqlite';
+import type { NextFunction, Request, RequestHandler, Response } from 'express';
 import type { AccountStatus, PlatformRole, User } from '@auction-hub/shared';
 import { verifyToken } from '../auth/crypto.js';
+import { COLLECTIONS, type FirestoreDb } from '../db/firestoreTypes.js';
 
 export interface AuthenticatedRequest extends Request {
   user?: User;
 }
 
-interface DbUserRow {
+export interface UserDoc {
   id: string;
   email: string;
-  display_name: string;
-  avatar_url: string | null;
-  platform_role: string;
+  emailLower?: string;
+  passwordHash?: string;
+  firebaseUid?: string | null;
+  displayName: string;
+  avatarUrl?: string | null;
+  platformRole: string;
   status: AccountStatus;
-  preferred_theme: 'dark' | 'light';
-  reduced_motion: number;
-  created_at: string;
-  updated_at: string;
+  preferredTheme: 'dark' | 'light';
+  reducedMotion: boolean;
+  createdAt: string;
+  updatedAt: string;
 }
 
-function normalizePlatformRole(raw: string): PlatformRole {
+export function normalizePlatformRole(raw: string): PlatformRole {
   if (raw === 'CREATOR' || raw === 'PLATFORM_OWNER') return 'CREATOR';
   if (raw === 'ORGANIZER') return 'ORGANIZER';
   return 'USER';
 }
 
-export function mapUserRow(row: DbUserRow): User {
+export function mapUserDoc(doc: Record<string, unknown>, idFallback?: string): User {
   return {
-    id: row.id,
-    email: row.email,
-    displayName: row.display_name,
-    avatarUrl: row.avatar_url,
-    platformRole: normalizePlatformRole(row.platform_role),
-    status: row.status,
-    preferredTheme: row.preferred_theme,
-    reducedMotion: Boolean(row.reduced_motion),
-    createdAt: row.created_at,
-    updatedAt: row.updated_at,
+    id: String(doc.id ?? idFallback ?? ''),
+    email: String(doc.email ?? ''),
+    displayName: String(doc.displayName ?? doc.display_name ?? ''),
+    avatarUrl: (doc.avatarUrl ?? doc.avatar_url ?? null) as string | null,
+    platformRole: normalizePlatformRole(String(doc.platformRole ?? doc.platform_role ?? 'USER')),
+    status: (doc.status ?? 'ACTIVE') as AccountStatus,
+    preferredTheme: ((doc.preferredTheme ?? doc.preferred_theme ?? 'dark') as 'dark' | 'light'),
+    reducedMotion: Boolean(doc.reducedMotion ?? doc.reduced_motion ?? false),
+    createdAt: String(doc.createdAt ?? doc.created_at ?? ''),
+    updatedAt: String(doc.updatedAt ?? doc.updated_at ?? ''),
   };
 }
 
-export function attachUser(db: DatabaseSync, jwtSecret: string) {
+// Keep alias for compatibility where tests/modules import mapUserRow
+export const mapUserRow = mapUserDoc;
+
+export function asyncHandler(
+  fn: (req: AuthenticatedRequest, res: Response, next: NextFunction) => Promise<void> | void,
+): RequestHandler {
+  return (req, res, next) => {
+    Promise.resolve(fn(req as AuthenticatedRequest, res, next)).catch(next);
+  };
+}
+
+export function attachUser(db: FirestoreDb, jwtSecret: string) {
   return (req: AuthenticatedRequest, _res: Response, next: NextFunction) => {
     const authHeader = req.headers.authorization;
     const token = authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : null;
@@ -56,17 +70,16 @@ export function attachUser(db: DatabaseSync, jwtSecret: string) {
       return;
     }
 
-    const row = db
-      .prepare(
-        `SELECT id, email, display_name, avatar_url, platform_role, status, preferred_theme, reduced_motion, created_at, updated_at
-         FROM users WHERE id = ?`,
-      )
-      .get(payload.sub) as DbUserRow | undefined;
-
-    if (row) {
-      req.user = mapUserRow(row);
-    }
-    next();
+    db.collection(COLLECTIONS.users)
+      .doc(payload.sub)
+      .get()
+      .then((snap) => {
+        if (snap.exists && snap.data()) {
+          req.user = mapUserDoc(snap.data()!, snap.id);
+        }
+        next();
+      })
+      .catch(next);
   };
 }
 
