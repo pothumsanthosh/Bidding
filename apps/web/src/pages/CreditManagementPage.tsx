@@ -12,7 +12,12 @@ import {
   Trash2,
   WifiOff,
 } from 'lucide-react';
-import type { CreditTransaction, EventRecord, OfflineReconciliationEntry } from '@auction-hub/shared';
+import {
+  ALL_TEAMS_BONUS_TARGET,
+  type CreditTransaction,
+  type EventRecord,
+  type OfflineReconciliationEntry,
+} from '@auction-hub/shared';
 import { apiRequest, getAuthToken, resolveApiUrl } from '../lib/api';
 import { getPortalHome, getPortalPrefix } from '../lib/portal';
 import { useAuth } from '../context/AuthContext';
@@ -103,15 +108,23 @@ export function CreditManagementPage() {
     void loadCredits();
   }, [loadCredits]);
 
-  const selectedBonusTeam = data?.teams.find((t) => t.id === bonusTeamId);
+  const activeBonusTeams = data?.teams.filter((t) => t.status !== 'DISQUALIFIED') ?? [];
+  const isAllTeamsBonus = bonusTeamId === ALL_TEAMS_BONUS_TARGET;
+  const selectedBonusTeam = !isAllTeamsBonus
+    ? data?.teams.find((t) => t.id === bonusTeamId)
+    : undefined;
+  const hasValidBonusRecipient = Boolean(
+    selectedBonusTeam || (isAllTeamsBonus && activeBonusTeams.length > 0),
+  );
   const projectedBonusBalance = selectedBonusTeam
     ? selectedBonusTeam.balance + Math.max(0, bonusAmount)
     : 0;
+  const totalAllBonusDistributed = Math.max(0, bonusAmount) * activeBonusTeams.length;
 
   const openBonusConfirmModal = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!selectedBonusTeam) {
-      pushToast({ tone: 'error', title: 'Select a team first' });
+    if (!hasValidBonusRecipient) {
+      pushToast({ tone: 'error', title: 'Select a team or All Teams first' });
       return;
     }
     if (!Number.isInteger(bonusAmount) || bonusAmount <= 0) {
@@ -144,7 +157,9 @@ export function CreditManagementPage() {
       pushToast({
         tone: 'success',
         title: `Manual bonus (+${bonusAmount.toLocaleString()} cr) awarded!`,
-        message: `${selectedBonusTeam?.name ?? 'Team'} balance updated cleanly.`,
+        message: isAllTeamsBonus
+          ? `All ${activeBonusTeams.length} active teams updated cleanly.`
+          : `${selectedBonusTeam?.name ?? 'Team'} balance updated cleanly.`,
       });
       await loadCredits();
     } catch (err) {
@@ -411,11 +426,18 @@ export function CreditManagementPage() {
                   {data.teams.length === 0 ? (
                     <option value="">No teams registered yet</option>
                   ) : (
-                    data.teams.map((t) => (
-                      <option key={t.id} value={t.id}>
-                        {t.name} ({t.balance.toLocaleString()} cr)
-                      </option>
-                    ))
+                    <>
+                      {activeBonusTeams.length > 0 && (
+                        <option value={ALL_TEAMS_BONUS_TARGET}>
+                          All Teams ({activeBonusTeams.length} active)
+                        </option>
+                      )}
+                      {data.teams.map((t) => (
+                        <option key={t.id} value={t.id}>
+                          {t.name} ({t.balance.toLocaleString()} cr)
+                        </option>
+                      ))}
+                    </>
                   )}
                 </Select>
                 <Input
@@ -438,7 +460,25 @@ export function CreditManagementPage() {
               </div>
 
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-1">
-                {selectedBonusTeam ? (
+                {isAllTeamsBonus && activeBonusTeams.length > 0 ? (
+                  <div className="rounded-xl bg-bg-secondary px-4 py-2.5 border border-success/30 text-xs flex flex-wrap items-center gap-3">
+                    <span className="text-text-secondary">
+                      Recipients:{' '}
+                      <strong className="text-text-primary">
+                        All {activeBonusTeams.length} active teams
+                      </strong>
+                    </span>
+                    <span className="text-success font-mono font-bold">
+                      +{Math.max(0, bonusAmount).toLocaleString()} cr each
+                    </span>
+                    <span className="text-text-secondary">
+                      → Total:{' '}
+                      <strong className="font-mono text-accent">
+                        +{totalAllBonusDistributed.toLocaleString()} cr
+                      </strong>
+                    </span>
+                  </div>
+                ) : selectedBonusTeam ? (
                   <div className="rounded-xl bg-bg-secondary px-4 py-2.5 border border-success/30 text-xs flex flex-wrap items-center gap-3">
                     <span className="text-text-secondary">
                       Current:{' '}
@@ -464,7 +504,7 @@ export function CreditManagementPage() {
                 <Button
                   type="submit"
                   className="whitespace-nowrap shrink-0"
-                  disabled={!selectedBonusTeam || bonusAmount <= 0 || !bonusReason.trim()}
+                  disabled={!hasValidBonusRecipient || bonusAmount <= 0 || !bonusReason.trim()}
                 >
                   <Award className="h-4 w-4" /> Award Bonus
                 </Button>
@@ -486,11 +526,18 @@ export function CreditManagementPage() {
                   {data.teams.length === 0 ? (
                     <option value="">No teams registered yet</option>
                   ) : (
-                    data.teams.map((t) => (
-                      <option key={t.id} value={t.id}>
-                        {t.name} ({t.balance.toLocaleString()} cr)
-                      </option>
-                    ))
+                    <>
+                      {activeBonusTeams.length > 0 && (
+                        <option value={ALL_TEAMS_BONUS_TARGET}>
+                          All Teams ({activeBonusTeams.length} active)
+                        </option>
+                      )}
+                      {data.teams.map((t) => (
+                        <option key={t.id} value={t.id}>
+                          {t.name} ({t.balance.toLocaleString()} cr)
+                        </option>
+                      ))}
+                    </>
                   )}
                 </Select>
                 <Select
@@ -931,27 +978,49 @@ export function CreditManagementPage() {
           title="Confirm Manual Bonus Award"
         >
           <div className="space-y-3 text-sm">
-            <p>
-              Team: <strong>{selectedBonusTeam?.name}</strong>
-            </p>
-            <p>
-              Current Balance:{' '}
-              <strong className="font-mono">
-                {selectedBonusTeam?.balance.toLocaleString()} cr
-              </strong>
-            </p>
-            <p>
-              Bonus Amount:{' '}
-              <strong className="font-mono text-success">
-                +{bonusAmount.toLocaleString()} credits
-              </strong>
-            </p>
-            <p>
-              New Balance:{' '}
-              <strong className="font-mono text-accent">
-                {projectedBonusBalance.toLocaleString()} cr
-              </strong>
-            </p>
+            {isAllTeamsBonus ? (
+              <>
+                <p>
+                  Recipients: <strong>All Active Teams ({activeBonusTeams.length} teams)</strong>
+                </p>
+                <p>
+                  Bonus Per Team:{' '}
+                  <strong className="font-mono text-success">
+                    +{bonusAmount.toLocaleString()} credits
+                  </strong>
+                </p>
+                <p>
+                  Total Credits Distributed:{' '}
+                  <strong className="font-mono text-accent">
+                    +{totalAllBonusDistributed.toLocaleString()} credits
+                  </strong>
+                </p>
+              </>
+            ) : (
+              <>
+                <p>
+                  Team: <strong>{selectedBonusTeam?.name}</strong>
+                </p>
+                <p>
+                  Current Balance:{' '}
+                  <strong className="font-mono">
+                    {selectedBonusTeam?.balance.toLocaleString()} cr
+                  </strong>
+                </p>
+                <p>
+                  Bonus Amount:{' '}
+                  <strong className="font-mono text-success">
+                    +{bonusAmount.toLocaleString()} credits
+                  </strong>
+                </p>
+                <p>
+                  New Balance:{' '}
+                  <strong className="font-mono text-accent">
+                    {projectedBonusBalance.toLocaleString()} cr
+                  </strong>
+                </p>
+              </>
+            )}
             <p className="text-xs text-text-secondary">Reason: {bonusReason.trim()}</p>
             <p className="text-[11px] font-mono text-text-secondary">
               Reference Key: {bonusIdempotencyKey}

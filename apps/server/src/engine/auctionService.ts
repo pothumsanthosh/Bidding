@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import {
+  ALL_TEAMS_BONUS_TARGET,
   checkRecoveryEligibility,
   getEligibleBonusTeamIds,
   rankBids,
@@ -216,6 +217,134 @@ export async function awardManualBonus(
   }
   if (!idempotencyKey || idempotencyKey.trim().length < 8) {
     throw new Error('Valid idempotency reference is required.');
+  }
+
+  if (teamId === ALL_TEAMS_BONUS_TARGET) {
+    return db.runTransaction(async (tx) => {
+      const batchLockRef = db
+        .collection(COLLECTIONS.uniqueLocks)
+        .doc(`tx_idem_${encodeLockPart(idempotencyKey)}`);
+
+      const [teamsSnap, batchLockSnap] = await Promise.all([
+        tx.get(db.collection(COLLECTIONS.teams).where('eventId', '==', event.id)),
+        tx.get(batchLockRef),
+      ]);
+
+      const activeTeams = teamsSnap.docs
+        .filter((d) => String(d.data()?.status ?? 'ACTIVE') !== 'DISQUALIFIED')
+        .sort((a, b) => String(a.data()?.name ?? '').localeCompare(String(b.data()?.name ?? '')));
+
+      if (activeTeams.length === 0) {
+        throw new Error('No active teams are registered in this event.');
+      }
+
+      const teamIdemPairs = activeTeams.map((d) => ({
+        teamId: d.id,
+        teamName: String(d.data()!.name ?? ''),
+        balance: Number(d.data()!.balance ?? 0),
+        idemKey: `${idempotencyKey}-${d.id}`,
+      }));
+
+      const teamLockSnaps = await Promise.all(
+        teamIdemPairs.map((pair) =>
+          tx.get(
+            db
+              .collection(COLLECTIONS.uniqueLocks)
+              .doc(`tx_idem_${encodeLockPart(pair.idemKey)}`),
+          ),
+        ),
+      );
+
+      if (batchLockSnap.exists && batchLockSnap.data()?.transactionId) {
+        return {
+          duplicate: true as const,
+          transactionId: String(batchLockSnap.data()!.transactionId),
+          allTeams: true as const,
+        };
+      }
+
+      const existingTxByIdemKey = new Map<string, string>();
+      teamIdemPairs.forEach((pair, idx) => {
+        const snap = teamLockSnaps[idx];
+        if (snap?.exists && snap.data()?.transactionId) {
+          existingTxByIdemKey.set(pair.idemKey, String(snap.data()!.transactionId));
+        }
+      });
+
+      const preloaded: TxPreloadedCreditState = {
+        balanceByTeam: new Map(teamIdemPairs.map((p) => [p.teamId, p.balance])),
+        existingTxByIdemKey,
+      };
+
+      const awards: Array<{
+        transactionId: string;
+        teamId: string;
+        teamName: string;
+        previousBalance: number;
+        newBalance: number;
+      }> = [];
+
+      for (const pair of teamIdemPairs) {
+        const applied = applyTeamCreditDeltaInTx(
+          db,
+          tx,
+          {
+            eventId: event.id,
+            teamId: pair.teamId,
+            roundId: null,
+            delta: amount,
+            type: 'MANUAL_BONUS',
+            reason: trimmedReason,
+            adminUserId: actorUserId,
+            idempotencyKey: pair.idemKey,
+          },
+          preloaded,
+        );
+        if (applied.duplicate) {
+          return { duplicate: true as const, transactionId: applied.transactionId, allTeams: true as const };
+        }
+        awards.push({
+          transactionId: applied.transactionId,
+          teamId: pair.teamId,
+          teamName: pair.teamName,
+          previousBalance: applied.previousBalance!,
+          newBalance: applied.newBalance!,
+        });
+      }
+
+      const firstTxId = awards[0]!.transactionId;
+      tx.set(batchLockRef, {
+        transactionId: firstTxId,
+        allTeams: true,
+        teamCount: awards.length,
+        idempotencyKey,
+        createdAt: new Date().toISOString(),
+      });
+
+      logEventActivityInTx(
+        db,
+        tx,
+        event.id,
+        actorUserId,
+        actorRole,
+        'MANUAL_BONUS',
+        `Awarded +${amount.toLocaleString()} manual bonus credits to all ${awards.length} active teams: "${trimmedReason}".`,
+      );
+
+      return {
+        duplicate: false as const,
+        allTeams: true as const,
+        transactionId: firstTxId,
+        teamId: ALL_TEAMS_BONUS_TARGET,
+        teamName: `All Active Teams (${awards.length})`,
+        teamCount: awards.length,
+        amount,
+        totalDistributed: amount * awards.length,
+        type: 'MANUAL_BONUS' as const,
+        reason: trimmedReason,
+        awards,
+      };
+    });
   }
 
   return db.runTransaction(async (tx) => {

@@ -24,13 +24,14 @@ import {
   Unlock,
   XCircle,
 } from 'lucide-react';
-import type {
-  AuctionRound,
-  Bid,
-  EventRecord,
-  MediaImageRef,
-  QuestionType,
-  RankedBidder,
+import {
+  ALL_TEAMS_BONUS_TARGET,
+  type AuctionRound,
+  type Bid,
+  type EventRecord,
+  type MediaImageRef,
+  type QuestionType,
+  type RankedBidder,
 } from '@auction-hub/shared';
 import { apiRequest } from '../lib/api';
 import { subscribeToEventSync } from '../lib/eventSync';
@@ -1690,24 +1691,72 @@ export function LiveAuctionRoomPage() {
         title={manualBonusStep === 'CONFIRM' ? 'Confirm Manual Bonus' : 'Award Manual Bonus'}
       >
         {(() => {
-          const targetTeam = teams.find((t) => t.id === manualBonusTeamId);
+          const activeTeams = teams.filter((t) => t.status !== 'DISQUALIFIED');
+          const isAllTeams = manualBonusTeamId === ALL_TEAMS_BONUS_TARGET;
+          const targetTeam = !isAllTeams ? teams.find((t) => t.id === manualBonusTeamId) : undefined;
+          const hasValidRecipient = Boolean(targetTeam || (isAllTeams && activeTeams.length > 0));
           const nextBal = targetTeam ? targetTeam.balance + Math.max(0, manualBonusAmount) : 0;
-          if (manualBonusStep === 'CONFIRM' && targetTeam) {
+          const totalAllDistributed = Math.max(0, manualBonusAmount) * activeTeams.length;
+          if (manualBonusStep === 'CONFIRM' && hasValidRecipient) {
             return (
               <div className="space-y-3 text-sm">
-                <p>
-                  Team: <strong>{targetTeam.name}</strong>
-                </p>
-                <p>
-                  Current Balance: <strong className="font-mono">{targetTeam.balance.toLocaleString()} cr</strong>
-                </p>
-                <p>
-                  Bonus Amount:{' '}
-                  <strong className="font-mono text-success">+{manualBonusAmount.toLocaleString()} cr</strong>
-                </p>
-                <p>
-                  Updated Balance: <strong className="font-mono text-accent">{nextBal.toLocaleString()} cr</strong>
-                </p>
+                {isAllTeams ? (
+                  <>
+                    <p>
+                      Recipients:{' '}
+                      <strong>All Active Teams ({activeTeams.length} teams)</strong>
+                    </p>
+                    <p>
+                      Bonus Per Team:{' '}
+                      <strong className="font-mono text-success">
+                        +{manualBonusAmount.toLocaleString()} cr
+                      </strong>
+                    </p>
+                    <p>
+                      Total Credits Distributed:{' '}
+                      <strong className="font-mono text-accent">
+                        +{totalAllDistributed.toLocaleString()} cr
+                      </strong>
+                    </p>
+                    <div className="rounded-xl bg-bg-secondary p-2.5 border border-border/70 max-h-32 overflow-y-auto space-y-1 text-xs">
+                      {activeTeams.map((t) => (
+                        <div key={t.id} className="flex justify-between">
+                          <span className="text-text-secondary truncate pr-2">{t.name}</span>
+                          <span className="font-mono">
+                            {t.balance.toLocaleString()} →{' '}
+                            <strong className="text-accent">
+                              {(t.balance + Math.max(0, manualBonusAmount)).toLocaleString()} cr
+                            </strong>
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <p>
+                      Team: <strong>{targetTeam!.name}</strong>
+                    </p>
+                    <p>
+                      Current Balance:{' '}
+                      <strong className="font-mono">
+                        {targetTeam!.balance.toLocaleString()} cr
+                      </strong>
+                    </p>
+                    <p>
+                      Bonus Amount:{' '}
+                      <strong className="font-mono text-success">
+                        +{manualBonusAmount.toLocaleString()} cr
+                      </strong>
+                    </p>
+                    <p>
+                      Updated Balance:{' '}
+                      <strong className="font-mono text-accent">
+                        {nextBal.toLocaleString()} cr
+                      </strong>
+                    </p>
+                  </>
+                )}
                 <p className="text-xs text-text-secondary">Reason: {manualBonusReason.trim()}</p>
                 <div className="flex justify-end gap-2 pt-2">
                   <Button variant="outline" size="sm" onClick={() => setManualBonusStep('EDIT')}>
@@ -1723,7 +1772,7 @@ export function LiveAuctionRoomPage() {
                         await apiRequest(`/api/events/${eventId}/credits/manual-bonus`, {
                           method: 'POST',
                           body: JSON.stringify({
-                            teamId: targetTeam.id,
+                            teamId: isAllTeams ? ALL_TEAMS_BONUS_TARGET : targetTeam!.id,
                             amount: manualBonusAmount,
                             reason: manualBonusReason.trim(),
                             idempotencyKey: manualBonusKey,
@@ -1732,7 +1781,9 @@ export function LiveAuctionRoomPage() {
                         setManualBonusOpen(false);
                         pushToast({
                           tone: 'success',
-                          title: `Awarded +${manualBonusAmount} bonus to ${targetTeam.name}`,
+                          title: isAllTeams
+                            ? `Awarded +${manualBonusAmount.toLocaleString()} bonus to all ${activeTeams.length} teams`
+                            : `Awarded +${manualBonusAmount} bonus to ${targetTeam!.name}`,
                         });
                         void loadState();
                       } catch (err) {
@@ -1760,6 +1811,11 @@ export function LiveAuctionRoomPage() {
                 value={manualBonusTeamId}
                 onChange={(e) => setManualBonusTeamId(e.target.value)}
               >
+                {activeTeams.length > 0 && (
+                  <option value={ALL_TEAMS_BONUS_TARGET}>
+                    All Teams ({activeTeams.length} active)
+                  </option>
+                )}
                 {teams.map((t) => (
                   <option key={t.id} value={t.id}>
                     {t.name} ({t.balance.toLocaleString()} cr)
@@ -1779,15 +1835,26 @@ export function LiveAuctionRoomPage() {
                 value={manualBonusReason}
                 onChange={(e) => setManualBonusReason(e.target.value)}
               />
-              {targetTeam && (
+              {isAllTeams ? (
                 <div className="rounded-xl bg-bg-secondary p-3 border border-success/30 text-xs flex justify-between">
                   <span className="text-text-secondary">
-                    Current: <strong className="font-mono">{targetTeam.balance.toLocaleString()} cr</strong>
+                    Recipients: <strong className="text-text-primary">{activeTeams.length} active teams</strong>
                   </span>
                   <span className="text-accent font-mono font-bold">
-                    Updated: {nextBal.toLocaleString()} cr
+                    Total: +{totalAllDistributed.toLocaleString()} cr
                   </span>
                 </div>
+              ) : (
+                targetTeam && (
+                  <div className="rounded-xl bg-bg-secondary p-3 border border-success/30 text-xs flex justify-between">
+                    <span className="text-text-secondary">
+                      Current: <strong className="font-mono">{targetTeam.balance.toLocaleString()} cr</strong>
+                    </span>
+                    <span className="text-accent font-mono font-bold">
+                      Updated: {nextBal.toLocaleString()} cr
+                    </span>
+                  </div>
+                )
               )}
               <div className="flex justify-end gap-2">
                 <Button variant="outline" size="sm" onClick={() => setManualBonusOpen(false)}>
@@ -1795,7 +1862,7 @@ export function LiveAuctionRoomPage() {
                 </Button>
                 <Button
                   size="sm"
-                  disabled={!targetTeam || manualBonusAmount <= 0 || !manualBonusReason.trim()}
+                  disabled={!hasValidRecipient || manualBonusAmount <= 0 || !manualBonusReason.trim()}
                   onClick={() => setManualBonusStep('CONFIRM')}
                 >
                   Award Bonus

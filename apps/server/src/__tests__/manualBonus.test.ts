@@ -1,4 +1,5 @@
 import http from 'node:http';
+import { ALL_TEAMS_BONUS_TARGET } from '@auction-hub/shared';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createMemoryFirestore } from '../db/memoryFirestore.js';
 import { seedInitialData } from '../db/seed.js';
@@ -260,5 +261,83 @@ describe('Manual Bonus Management (Organizer-Only, Idempotent & Concurrent)', ()
     };
     expect(stateJson.teams.find((t) => t.id === alphaId)?.balance).toBe(6700);
     expect(stateJson.teams.find((t) => t.id === betaId)?.balance).toBe(5400);
+  });
+
+  it('10. awards manual bonus to all active teams atomically via ALL_TEAMS_BONUS_TARGET with idempotency and skips disqualified teams', async () => {
+    const res = await fetch(`${baseUrl}/api/events/${eventId}/credits/manual-bonus`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${organizerToken}` },
+      body: JSON.stringify({
+        teamId: ALL_TEAMS_BONUS_TARGET,
+        amount: 300,
+        reason: 'Post-round bonus for all teams',
+        idempotencyKey: 'mb-all-teams-round1',
+      }),
+    });
+    expect(res.status).toBe(201);
+    const body = (await res.json()) as {
+      allTeams: boolean;
+      teamCount: number;
+      totalDistributed: number;
+      awards: Array<{ teamId: string; previousBalance: number; newBalance: number }>;
+    };
+    expect(body.allTeams).toBe(true);
+    expect(body.teamCount).toBe(2);
+    expect(body.totalDistributed).toBe(600);
+    expect(body.awards.find((a) => a.teamId === alphaId)).toMatchObject({
+      previousBalance: 6700,
+      newBalance: 7000,
+    });
+    expect(body.awards.find((a) => a.teamId === betaId)).toMatchObject({
+      previousBalance: 5400,
+      newBalance: 5700,
+    });
+
+    // Duplicate batch idempotency key is blocked cleanly with 409
+    const dupRes = await fetch(`${baseUrl}/api/events/${eventId}/credits/manual-bonus`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${organizerToken}` },
+      body: JSON.stringify({
+        teamId: ALL_TEAMS_BONUS_TARGET,
+        amount: 300,
+        reason: 'Post-round bonus for all teams',
+        idempotencyKey: 'mb-all-teams-round1',
+      }),
+    });
+    expect(dupRes.status).toBe(409);
+
+    // Ledger holds separate MANUAL_BONUS entries for each team
+    const creditsRes = await fetch(`${baseUrl}/api/events/${eventId}/credits?type=MANUAL_BONUS`, {
+      headers: { Authorization: `Bearer ${organizerToken}` },
+    });
+    const creditsJson = (await creditsRes.json()) as {
+      transactions: Array<{ teamId: string; amount: number; reason: string }>;
+    };
+    expect(
+      creditsJson.transactions.filter((t) => t.reason === 'Post-round bonus for all teams' && t.amount === 300),
+    ).toHaveLength(2);
+
+    // Disqualified team is excluded while active teams receive all-teams bonus
+    await fetch(`${baseUrl}/api/events/${eventId}/teams/${betaId}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${organizerToken}` },
+      body: JSON.stringify({ status: 'DISQUALIFIED' }),
+    });
+
+    const activeOnlyRes = await fetch(`${baseUrl}/api/events/${eventId}/credits/manual-bonus`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${organizerToken}` },
+      body: JSON.stringify({
+        teamId: ALL_TEAMS_BONUS_TARGET,
+        amount: 200,
+        reason: 'Round 2 active teams bonus',
+        idempotencyKey: 'mb-all-teams-round2',
+      }),
+    });
+    expect(activeOnlyRes.status).toBe(201);
+    const activeBody = (await activeOnlyRes.json()) as { teamCount: number; awards: Array<{ teamId: string; newBalance: number }> };
+    expect(activeBody.teamCount).toBe(1);
+    expect(activeBody.awards).toHaveLength(1);
+    expect(activeBody.awards[0]).toMatchObject({ teamId: alphaId, newBalance: 7200 });
   });
 });

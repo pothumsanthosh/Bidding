@@ -110,6 +110,8 @@ export const manualCreditSchema = z.object({
   idempotencyKey: z.string().min(8).max(128),
 });
 
+export const ALL_TEAMS_BONUS_TARGET = '__ALL_TEAMS__';
+
 export const manualBonusSchema = z.object({
   teamId: z.string().min(1, 'Please select a team'),
   amount: z.number().int('Bonus amount must be a whole number').positive('Bonus amount must be greater than zero'),
