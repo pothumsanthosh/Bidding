@@ -1,0 +1,264 @@
+import http from 'node:http';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { createDatabase } from '../db/schema.js';
+import { seedInitialData } from '../db/seed.js';
+import { createApp } from '../app.js';
+
+describe('Manual Bonus Management (Organizer-Only, Idempotent & Concurrent)', () => {
+  let server: http.Server;
+  let baseUrl: string;
+  let organizerToken: string;
+  let otherOrganizerToken: string;
+  let creatorToken: string;
+  let userAlphaToken: string;
+  let userBetaToken: string;
+
+  const eventId = 'evt_iete_electronic_auction';
+  const alphaId = 'team_silicon_titans';
+  const betaId = 'team_pulse_pioneers';
+
+  beforeAll(async () => {
+    const db = createDatabase(':memory:');
+    seedInitialData(db);
+    const app = createApp({ db, jwtSecret: 'test-secret-manual-bonus' });
+    server = http.createServer(app);
+    await new Promise<void>((resolve) => {
+      server.listen(0, '127.0.0.1', () => {
+        const addr = server.address() as { port: number };
+        baseUrl = `http://127.0.0.1:${addr.port}`;
+        resolve();
+      });
+    });
+
+    const login = async (email: string, password: string) => {
+      const r = await fetch(`${baseUrl}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email, password }),
+      });
+      return ((await r.json()) as { token: string }).token;
+    };
+
+    organizerToken = await login('organizer@college.edu', 'OrganizerPass123!');
+    creatorToken = await login('creator@auctionhub.io', 'CreatorPass123!');
+    userAlphaToken = await login('user.alpha@college.edu', 'UserPass123!');
+    userBetaToken = await login('user.beta@college.edu', 'UserPass123!');
+
+    // Sign up a second independent organizer
+    const regOther = await fetch(`${baseUrl}/api/auth/signup`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email: 'other.org@college.edu',
+        password: 'Password123!',
+        displayName: 'Other Organizer',
+        portalRole: 'ORGANIZER',
+      }),
+    });
+    otherOrganizerToken = ((await regOther.json()) as { token: string }).token;
+  });
+
+  afterAll(async () => {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  });
+
+  it('1-8. awards manual bonus with validation, RBAC, duplicate idempotency, concurrency safety, and multi-portal sync', async () => {
+    // 4. Unauthorized requests rejected (User, Creator, Other Organizer)
+    for (const token of [userAlphaToken, creatorToken, otherOrganizerToken]) {
+      const denied = await fetch(`${baseUrl}/api/events/${eventId}/credits/manual-bonus`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({
+          teamId: alphaId,
+          amount: 500,
+          reason: 'Unauthorized bonus',
+          idempotencyKey: 'mb-unauth-123456',
+        }),
+      });
+      expect(denied.status).toBe(403);
+    }
+
+    // 5. Invalid amounts & empty reasons rejected
+    for (const payload of [
+      { teamId: alphaId, amount: 0, reason: 'Zero', idempotencyKey: 'mb-bad-0000001' },
+      { teamId: alphaId, amount: -250, reason: 'Negative', idempotencyKey: 'mb-bad-0000002' },
+      { teamId: alphaId, amount: 12.5, reason: 'Float', idempotencyKey: 'mb-bad-0000003' },
+      { teamId: alphaId, amount: 500, reason: '   ', idempotencyKey: 'mb-bad-0000004' },
+      { teamId: 'non_existent_team', amount: 500, reason: 'Wrong event team', idempotencyKey: 'mb-bad-0000005' },
+    ]) {
+      const bad = await fetch(`${baseUrl}/api/events/${eventId}/credits/manual-bonus`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${organizerToken}` },
+        body: JSON.stringify(payload),
+      });
+      expect(bad.status).toBe(400);
+    }
+
+    // 1, 2, 3. Organizer awards +500 manual bonus to Alpha (5000 -> 5500)
+    const awardRes = await fetch(`${baseUrl}/api/events/${eventId}/credits/manual-bonus`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${organizerToken}` },
+      body: JSON.stringify({
+        teamId: alphaId,
+        amount: 500,
+        reason: 'Outstanding performance',
+        idempotencyKey: 'mb-alpha-500-unique',
+      }),
+    });
+    expect(awardRes.status).toBe(201);
+    const awardJson = (await awardRes.json()) as {
+      type: string;
+      previousBalance: number;
+      amount: number;
+      newBalance: number;
+      reason: string;
+    };
+    expect(awardJson.type).toBe('MANUAL_BONUS');
+    expect(awardJson.previousBalance).toBe(5000);
+    expect(awardJson.amount).toBe(500);
+    expect(awardJson.newBalance).toBe(5500);
+
+    // 6. Duplicate submission with same idempotencyKey must be rejected (409) and balance unchanged
+    const dupRes = await fetch(`${baseUrl}/api/events/${eventId}/credits/manual-bonus`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${organizerToken}` },
+      body: JSON.stringify({
+        teamId: alphaId,
+        amount: 500,
+        reason: 'Outstanding performance',
+        idempotencyKey: 'mb-alpha-500-unique',
+      }),
+    });
+    expect(dupRes.status).toBe(409);
+
+    // 7. Concurrent bonus requests preserve exact sum (5500 + 250 + 350 = 6100)
+    const [c1, c2] = await Promise.all([
+      fetch(`${baseUrl}/api/events/${eventId}/credits/manual-bonus`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${organizerToken}` },
+        body: JSON.stringify({
+          teamId: alphaId,
+          amount: 250,
+          reason: 'Teamwork award',
+          idempotencyKey: 'mb-concurrent-1111',
+        }),
+      }),
+      fetch(`${baseUrl}/api/events/${eventId}/credits/manual-bonus`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${organizerToken}` },
+        body: JSON.stringify({
+          teamId: alphaId,
+          amount: 350,
+          reason: 'Speed bonus',
+          idempotencyKey: 'mb-concurrent-2222',
+        }),
+      }),
+    ]);
+    expect(c1.status).toBe(201);
+    expect(c2.status).toBe(201);
+
+    // Organizer ledger shows permanent MANUAL_BONUS records with Awarded By & date filtering
+    const today = new Date().toISOString().slice(0, 10);
+    const ledgerRes = await fetch(
+      `${baseUrl}/api/events/${eventId}/credits?type=MANUAL_BONUS&from=${today}&to=${today}`,
+      { headers: { Authorization: `Bearer ${organizerToken}` } },
+    );
+    expect(ledgerRes.status).toBe(200);
+    const ledgerJson = (await ledgerRes.json()) as {
+      teams: Array<{ id: string; balance: number }>;
+      transactions: Array<{
+        type: string;
+        amount: number;
+        reason: string;
+        adminName: string | null;
+      }>;
+    };
+    expect(ledgerJson.teams.find((t) => t.id === alphaId)?.balance).toBe(6100);
+    expect(ledgerJson.transactions.length).toBe(3);
+    expect(ledgerJson.transactions[0]?.adminName).toBe('IETE Event Organizer');
+
+    // 8. Updated balance & MANUAL_BONUS visible in Team Alpha's portal, Live state, and Leaderboard
+    const myTeamRes = await fetch(`${baseUrl}/api/events/${eventId}/teams/my-team`, {
+      headers: { Authorization: `Bearer ${userAlphaToken}` },
+    });
+    const myTeamJson = (await myTeamRes.json()) as {
+      team: { balance: number };
+      transactions: Array<{ type: string; amount: number; reason: string }>;
+    };
+    expect(myTeamJson.team.balance).toBe(6100);
+    expect(myTeamJson.transactions.some((tx) => tx.type === 'MANUAL_BONUS' && tx.amount === 500)).toBe(true);
+
+    const lbRes = await fetch(`${baseUrl}/api/events/${eventId}/leaderboard`);
+    const lbJson = (await lbRes.json()) as {
+      leaderboard: Array<{ teamId: string; balance: number }>;
+    };
+    expect(lbJson.leaderboard.find((t) => t.teamId === alphaId)?.balance).toBe(6100);
+
+    // Other team (Beta) cannot inspect Alpha's private MANUAL_BONUS transactions via /credits
+    const betaCreditsRes = await fetch(`${baseUrl}/api/events/${eventId}/credits?teamId=${alphaId}`, {
+      headers: { Authorization: `Bearer ${userBetaToken}` },
+    });
+    const betaCreditsJson = (await betaCreditsRes.json()) as {
+      transactions: Array<{ teamId: string }>;
+    };
+    expect(betaCreditsJson.transactions.filter((t) => t.teamId === alphaId)).toEqual([]);
+  });
+
+  it('9. keeps automatic auction payouts, penalties & participation bonuses intact alongside manual bonuses', async () => {
+    // Award a manual bonus to non-bidding Team Beta (5000 -> 5400)
+    await fetch(`${baseUrl}/api/events/${eventId}/credits/manual-bonus`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${organizerToken}` },
+      body: JSON.stringify({
+        teamId: betaId,
+        amount: 400,
+        reason: 'Judges sportsmanship award',
+        idempotencyKey: 'mb-beta-nonbidder',
+      }),
+    });
+
+    // Run standard automatic auction round (EASY 1.5x, Alpha bids 1000 and answers right -> +500 net + 100 bonus = 6100 + 500 + 100 = 6700; Beta didn't bid -> stays 5400)
+    const openRes = await fetch(`${baseUrl}/api/events/${eventId}/live/rounds`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${organizerToken}` },
+      body: JSON.stringify({ category: 'Analog Electronics', difficulty: 'EASY', questionId: 'ea40_q01', selectionMode: 'MANUAL' }),
+    });
+    const { round } = (await openRes.json()) as { round: { id: string } };
+
+    await fetch(`${baseUrl}/api/events/${eventId}/live/rounds/${round.id}/bids`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${userAlphaToken}` },
+      body: JSON.stringify({ teamId: alphaId, amount: 1000, isPass: false }),
+    });
+    await fetch(`${baseUrl}/api/events/${eventId}/live/rounds/${round.id}/lock-bids`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${organizerToken}` },
+    });
+    await fetch(`${baseUrl}/api/events/${eventId}/live/rounds/${round.id}/reveal-bids`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${organizerToken}` },
+    });
+    await fetch(`${baseUrl}/api/events/${eventId}/live/rounds/${round.id}/reveal-question`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${organizerToken}` },
+    });
+    await fetch(`${baseUrl}/api/events/${eventId}/live/rounds/${round.id}/answer`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${userAlphaToken}` },
+      body: JSON.stringify({ selectedOption: 'Voltage follower' }),
+    });
+    await fetch(`${baseUrl}/api/events/${eventId}/live/rounds/${round.id}/complete-round`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${organizerToken}` },
+    });
+
+    const stateRes = await fetch(`${baseUrl}/api/events/${eventId}/live/state`, {
+      headers: { Authorization: `Bearer ${organizerToken}` },
+    });
+    const stateJson = (await stateRes.json()) as {
+      teams: Array<{ id: string; balance: number }>;
+    };
+    expect(stateJson.teams.find((t) => t.id === alphaId)?.balance).toBe(6700);
+    expect(stateJson.teams.find((t) => t.id === betaId)?.balance).toBe(5400);
+  });
+});

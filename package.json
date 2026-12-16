@@ -1,0 +1,24 @@
+{
+  "name": "auction-hub",
+  "version": "1.0.0",
+  "private": true,
+  "description": "AUCTION HUB — Universal Multi-Tenant Auction Event Platform",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "dev": "concurrently \"npm --workspace=apps/server run dev\" \"npm --workspace=apps/web run dev\"",
+    "dev:server": "npm --workspace=apps/server run dev",
+    "dev:web": "npm --workspace=apps/web run dev",
+    "build": "npm --workspace=packages/shared run build && npm --workspace=apps/server run build && npm --workspace=apps/web run build",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "typecheck": "npm --workspace=packages/shared run typecheck && npm --workspace=apps/server run typecheck && npm --workspace=apps/web run typecheck"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.2",
+    "typescript": "^5.8.2",
+    "vitest": "^3.0.9"
+  }
+}
