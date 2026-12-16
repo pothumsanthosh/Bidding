@@ -58,15 +58,23 @@ export function resolveApiUrl(path: string): string {
 }
 
 export function resolveWsUrl(pathWithQuery: string): string {
+  const token = getAuthToken();
+  const separator = pathWithQuery.includes('?') ? '&' : '?';
+  const authSuffix =
+    token && !pathWithQuery.includes('token=')
+      ? `${separator}token=${encodeURIComponent(token)}`
+      : '';
+  const target = `${pathWithQuery}${authSuffix}`;
+
   if (WS_BASE_URL) {
-    return `${WS_BASE_URL}${pathWithQuery}`;
+    return `${WS_BASE_URL}${target}`;
   }
   if (API_BASE_URL) {
     const wsOrigin = API_BASE_URL.replace(/^https:/i, 'wss:').replace(/^http:/i, 'ws:');
-    return `${wsOrigin}${pathWithQuery}`;
+    return `${wsOrigin}${target}`;
   }
   const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-  return `${protocol}//${window.location.host}${pathWithQuery}`;
+  return `${protocol}//${window.location.host}${target}`;
 }
 
 export async function apiRequest<T>(

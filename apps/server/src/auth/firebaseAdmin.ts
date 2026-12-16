@@ -15,17 +15,15 @@ export type FirebaseTokenVerifier = (idToken: string) => Promise<VerifiedFirebas
 export interface FirebaseAdminVerifierOptions {
   projectId?: string;
   serviceAccountJson?: string;
+  storageBucket?: string;
+  useApplicationDefault?: boolean;
 }
 
-/**
- * Creates a server-side Firebase ID token verifier using `firebase-admin`.
- * When explicit service-account credentials are not supplied, `projectId`
- * allows verifying Firebase RS256 ID tokens against Google's public certs
- * without embedding private keys in the environment.
- */
-export function createFirebaseIdTokenVerifier(
-  options: FirebaseAdminVerifierOptions = {},
-): FirebaseTokenVerifier | undefined {
+export function getOrInitFirebaseAdminApp(options: FirebaseAdminVerifierOptions = {}): {
+  app: App;
+  projectId: string;
+  hasExplicitCredential: boolean;
+} {
   let parsedServiceAccount: Record<string, unknown> | null = null;
   if (options.serviceAccountJson?.trim()) {
     parsedServiceAccount = JSON.parse(options.serviceAccountJson) as Record<string, unknown>;
@@ -37,44 +35,87 @@ export function createFirebaseIdTokenVerifier(
       ? parsedServiceAccount.project_id.trim()
       : '') ||
     process.env.GOOGLE_CLOUD_PROJECT?.trim() ||
-    '';
+    'bidding-68450';
 
-  const hasCredential = Boolean(parsedServiceAccount || process.env.GOOGLE_APPLICATION_CREDENTIALS);
-  if (!projectId && !hasCredential) {
+  const hasExplicitCredential = Boolean(
+    parsedServiceAccount ||
+      process.env.GOOGLE_APPLICATION_CREDENTIALS ||
+      options.useApplicationDefault ||
+      process.env.FIREBASE_USE_ADC === 'true',
+  );
+
+  const bucketSuffix = options.storageBucket ? `-${options.storageBucket}` : '';
+  const appName = `auction-hub-admin-${projectId}${bucketSuffix}`;
+  const existing = getApps().find((candidate) => candidate.name === appName);
+  if (existing) {
+    return { app: existing, projectId, hasExplicitCredential };
+  }
+
+  if (parsedServiceAccount) {
+    return {
+      app: initializeApp(
+        {
+          credential: cert(parsedServiceAccount as Parameters<typeof cert>[0]),
+          projectId,
+          ...(options.storageBucket ? { storageBucket: options.storageBucket } : {}),
+        },
+        appName,
+      ),
+      projectId,
+      hasExplicitCredential: true,
+    };
+  }
+
+  if (hasExplicitCredential) {
+    return {
+      app: initializeApp(
+        {
+          credential: applicationDefault(),
+          projectId,
+          ...(options.storageBucket ? { storageBucket: options.storageBucket } : {}),
+        },
+        appName,
+      ),
+      projectId,
+      hasExplicitCredential: true,
+    };
+  }
+
+  return {
+    app: initializeApp(
+      {
+        projectId,
+        ...(options.storageBucket ? { storageBucket: options.storageBucket } : {}),
+      },
+      appName,
+    ),
+    projectId,
+    hasExplicitCredential: false,
+  };
+}
+
+/**
+ * Creates a server-side Firebase ID token verifier using `firebase-admin`.
+ * When explicit service-account credentials are not supplied, `projectId`
+ * allows verifying Firebase RS256 ID tokens against Google's public certs
+ * without embedding private keys in the environment.
+ */
+export function createFirebaseIdTokenVerifier(
+  options: FirebaseAdminVerifierOptions = {},
+): FirebaseTokenVerifier | undefined {
+  const configuredProject =
+    options.projectId?.trim() ||
+    options.serviceAccountJson?.trim() ||
+    process.env.GOOGLE_APPLICATION_CREDENTIALS ||
+    process.env.GOOGLE_CLOUD_PROJECT?.trim();
+
+  if (!configuredProject) {
     return undefined;
   }
 
-  const appName = `auction-hub-firebase-${projectId || 'default'}`;
-  const getOrInitApp = (): App => {
-    const existing = getApps().find((candidate) => candidate.name === appName);
-    if (existing) return existing;
-
-    if (parsedServiceAccount) {
-      return initializeApp(
-        {
-          credential: cert(parsedServiceAccount as Parameters<typeof cert>[0]),
-          ...(projectId ? { projectId } : {}),
-        },
-        appName,
-      );
-    }
-
-    if (process.env.GOOGLE_APPLICATION_CREDENTIALS) {
-      return initializeApp(
-        {
-          credential: applicationDefault(),
-          ...(projectId ? { projectId } : {}),
-        },
-        appName,
-      );
-    }
-
-    return initializeApp({ projectId }, appName);
-  };
-
   return async (idToken: string): Promise<VerifiedFirebaseClaims> => {
-    const app = getOrInitApp() ?? getApp(appName);
-    const decoded = await getAuth(app).verifyIdToken(idToken, hasCredential);
+    const { app, hasExplicitCredential } = getOrInitFirebaseAdminApp(options);
+    const decoded = await getAuth(app).verifyIdToken(idToken, hasExplicitCredential);
     const email = typeof decoded.email === 'string' ? decoded.email.trim().toLowerCase() : '';
     if (!decoded.uid || !email) {
       throw new Error('Firebase token is missing uid or email.');
@@ -127,39 +168,19 @@ export interface FirebaseCreatorAdminClient {
 export function createFirebaseAdminCreatorClient(
   options: FirebaseAdminVerifierOptions = {},
 ): FirebaseCreatorAdminClient {
-  let parsedServiceAccount: Record<string, unknown> | null = null;
-  if (options.serviceAccountJson?.trim()) {
-    parsedServiceAccount = JSON.parse(options.serviceAccountJson) as Record<string, unknown>;
-  }
-
-  const projectId =
-    options.projectId?.trim() ||
-    (typeof parsedServiceAccount?.project_id === 'string'
-      ? parsedServiceAccount.project_id.trim()
-      : '') ||
-    process.env.GOOGLE_CLOUD_PROJECT?.trim() ||
-    'bidding-68450';
-
-  if (!parsedServiceAccount && !process.env.GOOGLE_APPLICATION_CREDENTIALS) {
+  const canUseAdc = Boolean(
+    options.serviceAccountJson?.trim() ||
+      process.env.GOOGLE_APPLICATION_CREDENTIALS ||
+      options.useApplicationDefault ||
+      process.env.FIREBASE_USE_ADC === 'true',
+  );
+  if (!canUseAdc) {
     throw new Error(
-      'Firebase Admin credentials are required. Set GOOGLE_APPLICATION_CREDENTIALS to your Firebase service-account JSON file path or set FIREBASE_SERVICE_ACCOUNT_JSON.',
+      'Firebase Admin credentials are required. Set GOOGLE_APPLICATION_CREDENTIALS, FIREBASE_SERVICE_ACCOUNT_JSON, or FIREBASE_USE_ADC=true (on GCE/GCP attached service identity).',
     );
   }
 
-  const appName = `auction-hub-admin-creator-${projectId}`;
-  const existing = getApps().find((candidate) => candidate.name === appName);
-  const app =
-    existing ??
-    initializeApp(
-      {
-        credential: parsedServiceAccount
-          ? cert(parsedServiceAccount as Parameters<typeof cert>[0])
-          : applicationDefault(),
-        projectId,
-      },
-      appName,
-    );
-
+  const { app } = getOrInitFirebaseAdminApp({ ...options, useApplicationDefault: true });
   const auth = getAuth(app);
 
   const toSummary = (record: Awaited<ReturnType<typeof auth.getUserByEmail>>): FirebaseAdminUserSummary => ({

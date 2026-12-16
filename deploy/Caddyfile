@@ -1,0 +1,17 @@
+# Replace api.yourdomain.com with your DNS A-record pointing to the GCE VM external IP.
+# Caddy automatically provisions and renews Let's Encrypt HTTPS/WSS TLS certificates.
+api.yourdomain.com {
+  encode zstd gzip
+
+  # WebSocket & API traffic proxied to the single Node.js + SQLite backend process
+  reverse_proxy 127.0.0.1:4000 {
+    flush_interval -1
+  }
+
+  header {
+    Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
+    X-Content-Type-Options "nosniff"
+    X-Frame-Options "DENY"
+    Referrer-Policy "strict-origin-when-cross-origin"
+  }
+}

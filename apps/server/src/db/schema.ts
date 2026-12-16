@@ -341,6 +341,8 @@ export function createDatabase(dbPath: string): DatabaseSync {
   ensureColumn('auction_rounds', 'bidding_time_seconds', 'bidding_time_seconds INTEGER NOT NULL DEFAULT 45');
   ensureColumn('auction_rounds', 'bidding_started_at', 'bidding_started_at TEXT');
   ensureColumn('auction_rounds', 'bidding_deadline_at', 'bidding_deadline_at TEXT');
+  ensureColumn('media_assets', 'storage_provider', `storage_provider TEXT NOT NULL DEFAULT 'local'`);
+  ensureColumn('media_assets', 'storage_path', 'storage_path TEXT');
 
   // Migrate legacy role values safely to the 3-portal model (CREATOR, ORGANIZER, USER) and remove Captain
   db.exec(`

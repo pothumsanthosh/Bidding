@@ -1,3 +1,4 @@
+import type { NextFunction, Request, Response } from 'express';
 import os from 'node:os';
 import path from 'node:path';
 import express from 'express';
@@ -5,6 +6,7 @@ import cors from 'cors';
 import type { DatabaseSync } from 'node:sqlite';
 import { attachUser } from './middleware/auth.js';
 import type { FirebaseTokenVerifier } from './auth/firebaseAdmin.js';
+import type { MediaStorageBackend } from './media/mediaStorage.js';
 import { createAuthRouter } from './routes/auth.js';
 import { createPublicRouter } from './routes/public.js';
 import { createOrganizationsRouter } from './routes/organizations.js';
@@ -25,6 +27,7 @@ export interface AppContext {
   jwtSecret: string;
   hub?: RealtimeHub;
   mediaDir?: string;
+  mediaStorage?: MediaStorageBackend;
   corsOrigins?: string[] | true;
   trustProxy?: TrustProxySetting;
   verifyFirebaseToken?: FirebaseTokenVerifier;
@@ -43,7 +46,23 @@ export function createApp(ctx: AppContext) {
   app.use(attachUser(ctx.db, ctx.jwtSecret));
 
   app.get('/api/health', (_req, res) => {
-    res.json({ ok: true, service: 'auction-hub-server', timestamp: new Date().toISOString() });
+    try {
+      ctx.db.prepare('SELECT 1 as ok').get();
+      res.json({
+        ok: true,
+        service: 'auction-hub-server',
+        db: 'ok',
+        mediaProvider: ctx.mediaStorage?.provider ?? 'local',
+        timestamp: new Date().toISOString(),
+      });
+    } catch {
+      res.status(503).json({
+        ok: false,
+        service: 'auction-hub-server',
+        db: 'unavailable',
+        timestamp: new Date().toISOString(),
+      });
+    }
   });
 
   app.get('/api/platform/settings', (_req, res) => {
@@ -78,12 +97,35 @@ export function createApp(ctx: AppContext) {
   app.use('/api/dashboard', createDashboardRouter(ctx.db));
   app.use('/api/platform', createPlatformRouter(ctx.db));
   app.use('/api/events', createEventsRouter(ctx.db, mediaDir));
-  app.use('/api/media', createMediaRouter(ctx.db, mediaDir));
+  app.use('/api/media', createMediaRouter(ctx.db, mediaDir, ctx.mediaStorage));
   app.use('/api/events/:eventId/teams', createTeamsRouter(ctx.db));
   app.use('/api/events/:eventId/questions', createQuestionsRouter(ctx.db, mediaDir));
   app.use('/api/events/:eventId/live', createAuctionRouter(ctx.db, ctx.hub));
   app.use('/api/events/:eventId/credits', createCreditsRouter(ctx.db, ctx.hub));
   app.use('/api/events/:eventId', createAnalyticsRouter(ctx.db));
+
+  app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+    const status =
+      typeof (err as { status?: unknown })?.status === 'number'
+        ? (err as { status: number }).status
+        : 500;
+    const isProd = process.env.NODE_ENV === 'production';
+    const message =
+      status < 500 && err instanceof Error
+        ? err.message
+        : isProd
+          ? 'Internal server error.'
+          : err instanceof Error
+            ? err.message
+            : 'Internal server error.';
+    if (status >= 500) {
+      console.error('[AUCTION HUB][http] Unhandled request error', {
+        status,
+        reason: err instanceof Error ? err.message : 'unknown',
+      });
+    }
+    res.status(status).json({ error: message });
+  });
 
   return app;
 }

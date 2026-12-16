@@ -1,0 +1,23 @@
+[Unit]
+Description=AUCTION HUB Node.js + SQLite + WebSocket Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=auctionhub
+Group=auctionhub
+WorkingDirectory=/opt/auction-hub/apps/server
+EnvironmentFile=/etc/auction-hub/server.env
+ExecStart=/usr/bin/node /opt/auction-hub/apps/server/dist/index.js
+Restart=always
+RestartSec=3
+TimeoutStopSec=20
+KillSignal=SIGTERM
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/auction-hub
+
+[Install]
+WantedBy=multi-user.target

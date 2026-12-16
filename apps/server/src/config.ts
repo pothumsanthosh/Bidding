@@ -94,6 +94,8 @@ export interface ServerConfig {
   trustProxy: TrustProxySetting;
   firebaseProjectId?: string;
   firebaseServiceAccountJson?: string;
+  mediaStorageProvider: 'local' | 'firebase';
+  firebaseStorageBucket?: string;
 }
 
 /**
@@ -182,6 +184,17 @@ export function resolveServerConfig(
   const firebaseProjectId =
     env.FIREBASE_PROJECT_ID?.trim() || env.VITE_FIREBASE_PROJECT_ID?.trim() || undefined;
   const firebaseServiceAccountJson = env.FIREBASE_SERVICE_ACCOUNT_JSON?.trim() || undefined;
+  const rawStorageProvider = (env.MEDIA_STORAGE_PROVIDER?.trim() || 'local').toLowerCase();
+  if (rawStorageProvider !== 'local' && rawStorageProvider !== 'firebase') {
+    throw new Error(`Invalid MEDIA_STORAGE_PROVIDER: ${env.MEDIA_STORAGE_PROVIDER}`);
+  }
+  const firebaseStorageBucket =
+    env.FIREBASE_STORAGE_BUCKET?.trim() || env.VITE_FIREBASE_STORAGE_BUCKET?.trim() || undefined;
+  if (rawStorageProvider === 'firebase' && !firebaseStorageBucket) {
+    throw new Error(
+      'FATAL: FIREBASE_STORAGE_BUCKET is required when MEDIA_STORAGE_PROVIDER=firebase.',
+    );
+  }
 
   return {
     nodeEnv,
@@ -197,5 +210,7 @@ export function resolveServerConfig(
     trustProxy,
     firebaseProjectId,
     firebaseServiceAccountJson,
+    mediaStorageProvider: rawStorageProvider,
+    firebaseStorageBucket,
   };
 }

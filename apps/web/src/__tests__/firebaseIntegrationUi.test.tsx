@@ -212,5 +212,22 @@ describe('Firebase Integration UI, Creator Email/Password Flow & Split-Hosting H
   it('preserves relative /api and same-host /ws defaults when split-deploy base URLs are empty', () => {
     expect(resolveApiUrl('/api/auth/firebase')).toBe('/api/auth/firebase');
     expect(resolveWsUrl('/ws?eventId=evt_1')).toContain('/ws?eventId=evt_1');
+
+    const store = new Map<string, string>();
+    Object.defineProperty(window, 'localStorage', {
+      configurable: true,
+      value: {
+        getItem: (k: string) => store.get(k) ?? null,
+        setItem: (k: string, v: string) => {
+          store.set(k, v);
+        },
+        removeItem: (k: string) => {
+          store.delete(k);
+        },
+      },
+    });
+    setAuthToken('jwt-ws-token');
+    expect(resolveWsUrl('/ws?eventId=evt_1')).toContain('token=jwt-ws-token');
+    setAuthToken(null);
   });
 });

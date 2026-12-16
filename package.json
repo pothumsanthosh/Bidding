@@ -15,7 +15,8 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "typecheck": "npm --workspace=packages/shared run typecheck && npm --workspace=apps/server run typecheck && npm --workspace=apps/web run typecheck",
-    "init:creator": "npm --workspace=apps/server run init:creator --"
+    "init:creator": "npm --workspace=apps/server run init:creator --",
+    "migrate:media": "npm --workspace=apps/server run migrate:media --"
   },
   "devDependencies": {
     "concurrently": "^9.1.2",

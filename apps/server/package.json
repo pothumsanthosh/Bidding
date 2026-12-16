@@ -9,7 +9,9 @@
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "start": "node dist/index.js",
     "init:creator": "tsx src/scripts/initCreator.ts",
-    "init:creator:prod": "node dist/scripts/initCreator.js"
+    "init:creator:prod": "node dist/scripts/initCreator.js",
+    "migrate:media": "tsx src/scripts/migrateMediaToStorage.ts",
+    "migrate:media:prod": "node dist/scripts/migrateMediaToStorage.js"
   },
   "dependencies": {
     "@auction-hub/shared": "*",

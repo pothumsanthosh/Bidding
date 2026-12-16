@@ -1,0 +1,138 @@
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import type { DatabaseSync } from 'node:sqlite';
+import { loadOptionalEnvFile } from '../config.js';
+import { createDatabase, runInTransaction } from '../db/schema.js';
+import { readMediaFile, type DbMediaAssetRow } from '../media/mediaService.js';
+import { createFirebaseMediaStorage, type MediaStorageBackend } from '../media/mediaStorage.js';
+
+export interface MediaMigrationReport {
+  totalLocalAssets: number;
+  migrated: number;
+  missingLocalFiles: number;
+  verificationFailed: number;
+  failedIds: string[];
+}
+
+/**
+ * Safely copies local `media_assets` binaries to Firebase Storage without
+ * deleting local rollback copies. Updates `storage_provider` and `storage_path`
+ * only after confirming upload and byte-size verification succeeded.
+ */
+export async function migrateLocalMediaToFirebaseStorage(
+  db: DatabaseSync,
+  mediaDir: string,
+  firebaseStorage: MediaStorageBackend,
+): Promise<MediaMigrationReport> {
+  if (firebaseStorage.provider !== 'firebase') {
+    throw new Error('Target storage backend must have provider "firebase".');
+  }
+
+  const rows = db
+    .prepare(`SELECT * FROM media_assets WHERE storage_provider != 'firebase' OR storage_path IS NULL`)
+    .all() as unknown as DbMediaAssetRow[];
+
+  const report: MediaMigrationReport = {
+    totalLocalAssets: rows.length,
+    migrated: 0,
+    missingLocalFiles: 0,
+    verificationFailed: 0,
+    failedIds: [],
+  };
+
+  for (const asset of rows) {
+    const bytes = readMediaFile(mediaDir, asset.storage_key);
+    if (!bytes) {
+      report.missingLocalFiles += 1;
+      report.failedIds.push(asset.id);
+      continue;
+    }
+
+    const ext = path.extname(asset.storage_key).replace(/^\./, '') || 'png';
+    const { storagePath } = firebaseStorage.buildStorageLocation({
+      id: asset.id,
+      ext,
+      kind: asset.kind,
+      ownerUserId: asset.owner_user_id,
+      eventId: asset.event_id,
+    });
+
+    try {
+      await firebaseStorage.write(storagePath, bytes, asset.mime_type);
+      if (firebaseStorage.verifyObject) {
+        const verified = await firebaseStorage.verifyObject(storagePath);
+        if (
+          !verified.exists ||
+          (verified.sizeBytes !== undefined && verified.sizeBytes !== bytes.length)
+        ) {
+          report.verificationFailed += 1;
+          report.failedIds.push(asset.id);
+          continue;
+        }
+      }
+
+      runInTransaction(db, () => {
+        db.prepare(
+          `UPDATE media_assets SET storage_provider = 'firebase', storage_path = ? WHERE id = ?`,
+        ).run(storagePath, asset.id);
+      });
+      report.migrated += 1;
+    } catch {
+      report.verificationFailed += 1;
+      report.failedIds.push(asset.id);
+    }
+  }
+
+  return report;
+}
+
+async function main() {
+  loadOptionalEnvFile();
+  const projectId = (
+    process.env.FIREBASE_PROJECT_ID ??
+    process.env.VITE_FIREBASE_PROJECT_ID ??
+    'bidding-68450'
+  ).trim();
+  const bucketName = (
+    process.env.FIREBASE_STORAGE_BUCKET ??
+    process.env.VITE_FIREBASE_STORAGE_BUCKET ??
+    ''
+  ).trim();
+  if (!bucketName) {
+    throw new Error('FIREBASE_STORAGE_BUCKET (or VITE_FIREBASE_STORAGE_BUCKET) is required.');
+  }
+
+  const scriptDir = path.dirname(fileURLToPath(import.meta.url));
+  const defaultDbPath = path.resolve(scriptDir, '../../data/auction-hub.sqlite');
+  const dbPath = process.env.DB_PATH?.trim() || defaultDbPath;
+  const mediaDir = process.env.MEDIA_DIR?.trim() || path.resolve(path.dirname(dbPath), 'media');
+
+  const db = createDatabase(dbPath);
+  try {
+    const firebaseStorage = createFirebaseMediaStorage({
+      bucketName,
+      mediaDir,
+      projectId,
+      serviceAccountJson: process.env.FIREBASE_SERVICE_ACCOUNT_JSON,
+      useApplicationDefault: true,
+    });
+    const report = await migrateLocalMediaToFirebaseStorage(db, mediaDir, firebaseStorage);
+    console.log(JSON.stringify({ ok: report.failedIds.length === 0, bucketName, report }, null, 2));
+    if (report.failedIds.length > 0) {
+      process.exitCode = 1;
+    }
+  } finally {
+    db.close();
+  }
+}
+
+const isEntrypoint =
+  process.argv[1] &&
+  path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+
+if (isEntrypoint) {
+  main().catch((err) => {
+    console.error(err instanceof Error ? err.message : 'Media migration failed.');
+    process.exit(1);
+  });
+}

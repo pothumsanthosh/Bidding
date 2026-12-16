@@ -2,17 +2,18 @@ import crypto from 'node:crypto';
 import express, { Router } from 'express';
 import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
-import { queryOne } from '../db/schema.js';
+import { queryOne, runInTransaction } from '../db/schema.js';
 import { requireAuth, type AuthenticatedRequest } from '../middleware/auth.js';
 import { getEventAccess } from '../middleware/eventAccess.js';
 import {
   canUserViewMediaAsset,
-  deleteMediaFile,
-  readMediaFile,
   validateAndInspectImage,
-  writeMediaFile,
   type DbMediaAssetRow,
 } from '../media/mediaService.js';
+import {
+  createLocalMediaStorage,
+  type MediaStorageBackend,
+} from '../media/mediaStorage.js';
 
 const KIND_VALUES = [
   'EVENT_COVER',
@@ -41,14 +42,18 @@ const patchMediaSchema = z.object({
   focalY: z.number().min(0).max(100),
 });
 
-export function createMediaRouter(db: DatabaseSync, mediaDir: string) {
+export function createMediaRouter(
+  db: DatabaseSync,
+  mediaDir: string,
+  mediaStorage: MediaStorageBackend = createLocalMediaStorage(mediaDir),
+) {
   const router = Router();
 
   router.post(
     '/upload',
     requireAuth,
     express.raw({ type: () => true, limit: '6mb' }),
-    (req: AuthenticatedRequest, res) => {
+    async (req: AuthenticatedRequest, res) => {
       const parsedQuery = uploadQuerySchema.safeParse(req.query);
       if (!parsedQuery.success) {
         res.status(400).json({
@@ -134,39 +139,58 @@ export function createMediaRouter(db: DatabaseSync, mediaDir: string) {
       }
 
       const id = `med_${crypto.randomUUID()}`;
-      const storageKey = `${id}.${inspected.ext}`;
+      const { storageKey, storagePath } = mediaStorage.buildStorageLocation({
+        id,
+        ext: inspected.ext,
+        kind,
+        ownerUserId: user.id,
+        eventId: eventId ?? null,
+      });
       const now = new Date().toISOString();
       const safeName = (fileName || `upload.${inspected.ext}`).slice(0, 180);
 
       try {
-        writeMediaFile(mediaDir, storageKey, req.body);
-      } catch {
+        await mediaStorage.write(storagePath, req.body, inspected.mimeType);
+      } catch (err) {
+        console.error('[AUCTION HUB][media/upload] Storage write failed', {
+          provider: mediaStorage.provider,
+          kind,
+          reason: err instanceof Error ? err.message : 'unknown',
+        });
         res.status(500).json({ error: 'Failed to persist image file on storage.' });
         return;
       }
 
-      db.prepare(
-        `INSERT INTO media_assets (
-          id, owner_user_id, event_id, question_id, team_id, kind,
-          mime_type, original_name, size_bytes, width, height, focal_x, focal_y, storage_key, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      ).run(
-        id,
-        user.id,
-        eventId ?? null,
-        questionId ?? null,
-        teamId ?? null,
-        kind,
-        inspected.mimeType,
-        safeName,
-        inspected.sizeBytes,
-        inspected.width,
-        inspected.height,
-        focalX,
-        focalY,
-        storageKey,
-        now,
-      );
+      try {
+        db.prepare(
+          `INSERT INTO media_assets (
+            id, owner_user_id, event_id, question_id, team_id, kind,
+            mime_type, original_name, size_bytes, width, height, focal_x, focal_y, storage_key, storage_provider, storage_path, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ).run(
+          id,
+          user.id,
+          eventId ?? null,
+          questionId ?? null,
+          teamId ?? null,
+          kind,
+          inspected.mimeType,
+          safeName,
+          inspected.sizeBytes,
+          inspected.width,
+          inspected.height,
+          focalX,
+          focalY,
+          storageKey,
+          mediaStorage.provider,
+          storagePath,
+          now,
+        );
+      } catch {
+        await mediaStorage.delete(storagePath, storageKey).catch(() => {});
+        res.status(500).json({ error: 'Failed to record uploaded media metadata.' });
+        return;
+      }
 
       res.status(201).json({
         asset: {
@@ -190,7 +214,7 @@ export function createMediaRouter(db: DatabaseSync, mediaDir: string) {
     },
   );
 
-  router.get('/:mediaId', (req: AuthenticatedRequest, res) => {
+  router.get('/:mediaId', async (req: AuthenticatedRequest, res) => {
     const mediaId = String(req.params.mediaId);
     const asset = queryOne<DbMediaAssetRow>(
       db,
@@ -208,7 +232,11 @@ export function createMediaRouter(db: DatabaseSync, mediaDir: string) {
       return;
     }
 
-    const bytes = readMediaFile(mediaDir, asset.storage_key);
+    const targetPath =
+      asset.storage_provider === 'firebase' && asset.storage_path
+        ? asset.storage_path
+        : asset.storage_key;
+    const bytes = await mediaStorage.read(targetPath, asset.storage_key);
     if (!bytes) {
       res.status(404).json({ error: 'Stored image binary is missing.' });
       return;
@@ -254,7 +282,7 @@ export function createMediaRouter(db: DatabaseSync, mediaDir: string) {
     res.json({ ok: true, id: mediaId, focalX: parsed.data.focalX, focalY: parsed.data.focalY });
   });
 
-  router.delete('/:mediaId', requireAuth, (req: AuthenticatedRequest, res) => {
+  router.delete('/:mediaId', requireAuth, async (req: AuthenticatedRequest, res) => {
     const mediaId = String(req.params.mediaId);
     const asset = queryOne<DbMediaAssetRow>(
       db,
@@ -277,50 +305,68 @@ export function createMediaRouter(db: DatabaseSync, mediaDir: string) {
       return;
     }
 
-    const targetUrl = `/api/media/${mediaId}`;
+    const targetStoragePath =
+      asset.storage_provider === 'firebase' && asset.storage_path
+        ? asset.storage_path
+        : asset.storage_key;
 
-    // Cleanly detach references across domain tables
-    db.prepare(`UPDATE platform_settings SET logo_url = NULL WHERE logo_url = ?`).run(targetUrl);
-    db.prepare(`UPDATE users SET avatar_url = NULL WHERE avatar_url = ?`).run(targetUrl);
-    db.prepare(`UPDATE events SET banner_url = NULL WHERE banner_url = ?`).run(targetUrl);
-    db.prepare(`UPDATE events SET cover_url = NULL WHERE cover_url = ?`).run(targetUrl);
-    db.prepare(`UPDATE events SET poster_url = NULL WHERE poster_url = ?`).run(targetUrl);
-    db.prepare(`UPDATE events SET logo_url = NULL WHERE logo_url = ?`).run(targetUrl);
-    db.prepare(`UPDATE teams SET logo_url = NULL WHERE logo_url = ?`).run(targetUrl);
-    db.prepare(`UPDATE teams SET avatar_url = NULL WHERE avatar_url = ?`).run(targetUrl);
-
-    if (asset.event_id) {
-      const evRow = queryOne<{ id: string; gallery_json: string }>(
-        db,
-        `SELECT id, gallery_json FROM events WHERE id = ?`,
-        asset.event_id,
-      );
-      if (evRow?.gallery_json) {
-        const filtered = (JSON.parse(evRow.gallery_json) as Array<{ id: string }>).filter(
-          (g) => g.id !== mediaId,
-        );
-        db.prepare(`UPDATE events SET gallery_json = ? WHERE id = ?`).run(
-          JSON.stringify(filtered),
-          evRow.id,
-        );
-      }
-
-      const qRows = db
-        .prepare(`SELECT id, images_json FROM questions WHERE event_id = ? AND images_json LIKE ?`)
-        .all(asset.event_id, `%${mediaId}%`) as Array<{ id: string; images_json: string }>;
-      for (const qr of qRows) {
-        const filteredImgs = (JSON.parse(qr.images_json) as Array<{ id: string }>).filter(
-          (img) => img.id !== mediaId,
-        );
-        db.prepare(`UPDATE questions SET images_json = ? WHERE id = ?`).run(
-          JSON.stringify(filteredImgs),
-          qr.id,
-        );
-      }
+    try {
+      await mediaStorage.delete(targetStoragePath, asset.storage_key);
+    } catch (err) {
+      console.error('[AUCTION HUB][media/delete] Storage delete failed', {
+        provider: mediaStorage.provider,
+        mediaId,
+        reason: err instanceof Error ? err.message : 'unknown',
+      });
+      res.status(500).json({ error: 'Failed to delete image binary from storage.' });
+      return;
     }
 
-    db.prepare(`DELETE FROM media_assets WHERE id = ?`).run(mediaId);
-    deleteMediaFile(mediaDir, asset.storage_key);
+    const targetUrl = `/api/media/${mediaId}`;
+
+    // Atomically detach references and remove asset record after storage deletion succeeds
+    runInTransaction(db, () => {
+      db.prepare(`UPDATE platform_settings SET logo_url = NULL WHERE logo_url = ?`).run(targetUrl);
+      db.prepare(`UPDATE users SET avatar_url = NULL WHERE avatar_url = ?`).run(targetUrl);
+      db.prepare(`UPDATE events SET banner_url = NULL WHERE banner_url = ?`).run(targetUrl);
+      db.prepare(`UPDATE events SET cover_url = NULL WHERE cover_url = ?`).run(targetUrl);
+      db.prepare(`UPDATE events SET poster_url = NULL WHERE poster_url = ?`).run(targetUrl);
+      db.prepare(`UPDATE events SET logo_url = NULL WHERE logo_url = ?`).run(targetUrl);
+      db.prepare(`UPDATE teams SET logo_url = NULL WHERE logo_url = ?`).run(targetUrl);
+      db.prepare(`UPDATE teams SET avatar_url = NULL WHERE avatar_url = ?`).run(targetUrl);
+
+      if (asset.event_id) {
+        const evRow = queryOne<{ id: string; gallery_json: string }>(
+          db,
+          `SELECT id, gallery_json FROM events WHERE id = ?`,
+          asset.event_id,
+        );
+        if (evRow?.gallery_json) {
+          const filtered = (JSON.parse(evRow.gallery_json) as Array<{ id: string }>).filter(
+            (g) => g.id !== mediaId,
+          );
+          db.prepare(`UPDATE events SET gallery_json = ? WHERE id = ?`).run(
+            JSON.stringify(filtered),
+            evRow.id,
+          );
+        }
+
+        const qRows = db
+          .prepare(`SELECT id, images_json FROM questions WHERE event_id = ? AND images_json LIKE ?`)
+          .all(asset.event_id, `%${mediaId}%`) as Array<{ id: string; images_json: string }>;
+        for (const qr of qRows) {
+          const filteredImgs = (JSON.parse(qr.images_json) as Array<{ id: string }>).filter(
+            (img) => img.id !== mediaId,
+          );
+          db.prepare(`UPDATE questions SET images_json = ? WHERE id = ?`).run(
+            JSON.stringify(filteredImgs),
+            qr.id,
+          );
+        }
+      }
+
+      db.prepare(`DELETE FROM media_assets WHERE id = ?`).run(mediaId);
+    });
 
     res.json({ ok: true, deletedId: mediaId });
   });

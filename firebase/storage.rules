@@ -1,0 +1,38 @@
+rules_version = '2';
+
+// AUCTION HUB Firebase Storage Security Rules
+// All media uploads, sealed QUESTION_IMAGE authorization, and deletions are
+// enforced authoritatively by the Node.js/Express backend via Firebase Admin SDK
+// and RBAC (GET /api/media/:mediaId). Direct public reads/writes are blocked.
+service firebase.storage {
+  match /b/{bucket}/o {
+    function isValidImageUpload() {
+      return request.resource != null
+        && request.resource.size <= 5 * 1024 * 1024
+        && request.resource.contentType.matches('image/(jpeg|png|webp)');
+    }
+
+    // Platform branding & event/question/team assets are strictly backend-mediated
+    // so unreleased QUESTION_IMAGEs and private event assets never leak directly.
+    match /auction-hub/platform/{allPaths=**} {
+      allow read, write: if false;
+    }
+
+    match /auction-hub/events/{eventId}/{allPaths=**} {
+      allow read, write: if false;
+    }
+
+    // User avatar path: strictly scoped to the matching Firebase UID if accessed directly
+    match /auction-hub/users/{uid}/USER_AVATAR/{fileName} {
+      allow read: if request.auth != null && request.auth.uid == uid;
+      allow write: if request.auth != null
+        && request.auth.uid == uid
+        && isValidImageUpload();
+    }
+
+    // Deny all other paths by default
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+  }
+}

@@ -32,6 +32,8 @@ export interface DbMediaAssetRow {
   focal_x: number;
   focal_y: number;
   storage_key: string;
+  storage_provider?: string;
+  storage_path?: string | null;
   created_at: string;
 }
 
