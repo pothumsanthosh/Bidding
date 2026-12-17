@@ -3,6 +3,8 @@ import { Router } from 'express';
 import { z } from 'zod';
 import { generateInviteCode } from '../auth/crypto.js';
 import { COLLECTIONS, encodeLockPart, type FirestoreDb } from '../db/firestoreTypes.js';
+import { deleteEventTeam, TeamDeletionBlockedError } from '../engine/auctionService.js';
+import type { MediaStorageBackend } from '../media/mediaStorage.js';
 import { asyncHandler, requireAuth, requirePortalRole, type AuthenticatedRequest } from '../middleware/auth.js';
 import { getEventAccess } from '../middleware/eventAccess.js';
 import { publishEventSync } from '../realtime/eventSync.js';
@@ -31,7 +33,11 @@ const inviteMemberSchema = z.object({
   email: z.string().trim().email(),
 });
 
-export function createTeamsRouter(db: FirestoreDb, hub?: RealtimeHub) {
+export function createTeamsRouter(
+  db: FirestoreDb,
+  hub?: RealtimeHub,
+  mediaStorage?: MediaStorageBackend,
+) {
   const router = Router({ mergeParams: true });
 
   router.get(
@@ -539,6 +545,53 @@ export function createTeamsRouter(db: FirestoreDb, hub?: RealtimeHub) {
 
       await publishEventSync(db, eventId, 'TEAM_UPDATED', hub);
       res.json({ ok: true });
+    }),
+  );
+
+  router.delete(
+    '/:teamId',
+    requirePortalRole('ORGANIZER'),
+    asyncHandler(async (req: AuthenticatedRequest, res) => {
+      const eventId = String(req.params.eventId);
+      const teamId = String(req.params.teamId);
+      const access = await getEventAccess(db, eventId, req.user);
+      if (!access) {
+        res.status(404).json({ error: 'Event not found.' });
+        return;
+      }
+      if (!access.hasPermission('event:manage_teams')) {
+        res.status(403).json({ error: 'Only authorized event organizers or admins can delete teams.' });
+        return;
+      }
+
+      try {
+        const result = await deleteEventTeam(db, {
+          event: access.event,
+          teamId,
+          actorUserId: req.user!.id,
+          actorRole: access.role ?? 'EVENT_ORGANIZER',
+          mediaStorage,
+        });
+
+        if (!result.found) {
+          res.status(404).json({ error: 'Team not found in this event.' });
+          return;
+        }
+
+        await publishEventSync(db, eventId, 'TEAM_DELETED', hub);
+        res.json({
+          ok: true,
+          deletedTeamId: result.deletedTeamId,
+          teamName: result.teamName,
+          removedCounts: result.removedCounts,
+        });
+      } catch (err) {
+        if (err instanceof TeamDeletionBlockedError) {
+          res.status(409).json({ error: err.message });
+          return;
+        }
+        res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to delete team.' });
+      }
     }),
   );
 

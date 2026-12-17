@@ -1,11 +1,12 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
-import { AlertTriangle, Copy, PlusCircle, RefreshCw, ShieldAlert, UserMinus, Users } from 'lucide-react';
+import { AlertTriangle, Copy, PlusCircle, RefreshCw, ShieldAlert, Trash2, UserMinus, Users } from 'lucide-react';
 import { apiRequest } from '../lib/api';
+import { subscribeToEventSync } from '../lib/eventSync';
 import { getPortalHome, getPortalPrefix } from '../lib/portal';
 import { useAuth } from '../context/AuthContext';
 import { AppShell } from '../components/layout/AppShell';
-import { Badge, Button, Card, EmptyState, Input, useToast } from '../components/ui/Primitives';
+import { Badge, Button, Card, EmptyState, Input, Modal, useToast } from '../components/ui/Primitives';
 import { AuthorizedImage } from '../components/media/AuthorizedImage';
 import { ImageUploader } from '../components/media/ImageUploader';
 
@@ -41,6 +42,8 @@ export function TeamManagementPage() {
   const [leadEmail, setLeadEmail] = useState('');
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [teamToDelete, setTeamToDelete] = useState<TeamEntry | null>(null);
+  const [deletingTeam, setDeletingTeam] = useState(false);
 
   const loadTeams = useCallback(async () => {
     if (!eventId) return;
@@ -63,9 +66,39 @@ export function TeamManagementPage() {
 
   useEffect(() => {
     void loadTeams();
-  }, [loadTeams]);
+    if (!eventId) return;
+    return subscribeToEventSync({
+      eventId,
+      onSync: () => void loadTeams(),
+    });
+  }, [eventId, loadTeams]);
 
   const isManager = myRole === 'EVENT_ORGANIZER' || myRole === 'EVENT_ADMIN';
+
+  const handleConfirmDeleteTeam = async () => {
+    if (!eventId || !teamToDelete || deletingTeam) return;
+    setDeletingTeam(true);
+    try {
+      await apiRequest(`/api/events/${eventId}/teams/${teamToDelete.id}`, {
+        method: 'DELETE',
+      });
+      pushToast({
+        tone: 'success',
+        title: `Team "${teamToDelete.name}" deleted`,
+        message: 'Team roster, balances, and participation records were cleanly removed.',
+      });
+      setTeamToDelete(null);
+      await loadTeams();
+    } catch (err) {
+      pushToast({
+        tone: 'error',
+        title: 'Cannot delete team',
+        message: err instanceof Error ? err.message : 'Failed to delete team.',
+      });
+    } finally {
+      setDeletingTeam(false);
+    }
+  };
 
   const handleCreateTeam = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -280,7 +313,7 @@ export function TeamManagementPage() {
                         void loadTeams();
                       }}
                     />
-                    <div className="flex justify-end">
+                    <div className="flex flex-wrap items-center justify-end gap-2">
                       <Button
                         size="sm"
                         variant={team.status === 'ACTIVE' ? 'danger' : 'secondary'}
@@ -297,6 +330,17 @@ export function TeamManagementPage() {
                         <ShieldAlert className="h-3.5 w-3.5" />
                         {team.status === 'ACTIVE' ? 'Disqualify' : 'Restore'}
                       </Button>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        aria-label={`Delete team ${team.name}`}
+                        title={`Delete team ${team.name}`}
+                        className="border-danger/50 text-danger hover:bg-danger/10"
+                        onClick={() => setTeamToDelete(team)}
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                        Delete Team
+                      </Button>
                     </div>
                   </div>
                 )}
@@ -304,6 +348,51 @@ export function TeamManagementPage() {
             ))}
           </div>
         )}
+
+        <Modal
+          open={Boolean(teamToDelete)}
+          onClose={() => !deletingTeam && setTeamToDelete(null)}
+          title="Delete Team?"
+        >
+          {teamToDelete && (
+            <div className="space-y-4 text-sm">
+              <p className="text-text-primary font-medium">
+                Are you sure you want to delete this team?
+              </p>
+              <div className="rounded-xl bg-danger/10 border border-danger/35 p-3 text-xs space-y-1">
+                <p className="font-bold text-danger text-sm">{teamToDelete.name}</p>
+                <p className="text-text-secondary">
+                  Balance: <strong className="font-mono">{teamToDelete.balance.toLocaleString()} cr</strong> •{' '}
+                  Members: <strong>{teamToDelete.members.length}</strong>
+                </p>
+              </div>
+              <p className="text-xs text-text-secondary">
+                Deleting this team permanently removes its team membership, credits, and auction
+                participation while preserving all other teams and event history.
+              </p>
+              <div className="flex justify-end gap-2 pt-1">
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={deletingTeam}
+                  onClick={() => setTeamToDelete(null)}
+                >
+                  Cancel
+                </Button>
+                <Button
+                  type="button"
+                  variant="danger"
+                  size="sm"
+                  loading={deletingTeam}
+                  onClick={handleConfirmDeleteTeam}
+                >
+                  <Trash2 className="h-3.5 w-3.5" /> Delete
+                </Button>
+              </div>
+            </div>
+          )}
+        </Modal>
       </div>
     </AppShell>
   );

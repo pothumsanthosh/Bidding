@@ -41,8 +41,14 @@ export function TeamDashboardPage() {
   const load = useCallback(() => {
     if (!eventId) return;
     apiRequest<MyTeamResponse>(`/api/events/${eventId}/teams/my-team`)
-      .then(setData)
-      .catch((err) => setError(err instanceof Error ? err.message : 'Unable to load team'));
+      .then((res) => {
+        setError(null);
+        setData(res);
+      })
+      .catch((err) => {
+        setData(null);
+        setError(err instanceof Error ? err.message : 'Unable to load team');
+      });
   }, [eventId]);
 
   useEffect(() => {

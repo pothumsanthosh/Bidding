@@ -21,12 +21,20 @@ import {
   type FirestoreDocRef,
   type FirestoreTransaction,
 } from '../db/firestoreTypes.js';
+import type { MediaStorageBackend } from '../media/mediaStorage.js';
 import { logEventActivityInTx } from '../routes/events.js';
 
 export class DeadlineExpiredError extends Error {
   constructor(message: string) {
     super(message);
     this.name = 'DeadlineExpiredError';
+  }
+}
+
+export class TeamDeletionBlockedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'TeamDeletionBlockedError';
   }
 }
 
@@ -1957,6 +1965,298 @@ export async function restartEvent(
     await eventRef.update({ restartingAt: null }).catch(() => {});
     throw err;
   }
+}
+
+export async function deleteEventTeam(
+  db: FirestoreDb,
+  params: {
+    event: EventRecord;
+    teamId: string;
+    actorUserId: string;
+    actorRole: string;
+    mediaStorage?: MediaStorageBackend;
+  },
+) {
+  const { event, teamId, actorUserId, actorRole, mediaStorage } = params;
+
+  const txResult = await db.runTransaction(async (tx) => {
+    const eventRef = db.collection(COLLECTIONS.events).doc(event.id);
+    const teamRef = db.collection(COLLECTIONS.teams).doc(teamId);
+
+    // 1. Read all team-scoped & event-state collections up front (strict Firestore read-before-write)
+    const [
+      evSnap,
+      teamSnap,
+      teamsSnap,
+      roundsSnap,
+      membersSnap,
+      bidsSnap,
+      txSnap,
+      recoverySnap,
+      invitesSnap,
+      mediaSnap,
+    ] = await Promise.all([
+      tx.get(eventRef),
+      tx.get(teamRef),
+      tx.get(db.collection(COLLECTIONS.teams).where('eventId', '==', event.id)),
+      tx.get(db.collection(COLLECTIONS.auctionRounds).where('eventId', '==', event.id)),
+      tx.get(db.collection(COLLECTIONS.teamMembers).where('teamId', '==', teamId)),
+      tx.get(db.collection(COLLECTIONS.bids).where('teamId', '==', teamId)),
+      tx.get(db.collection(COLLECTIONS.transactions).where('teamId', '==', teamId)),
+      tx.get(db.collection(COLLECTIONS.recoverySessions).where('teamId', '==', teamId)),
+      tx.get(db.collection(COLLECTIONS.invitations).where('teamId', '==', teamId)),
+      tx.get(db.collection(COLLECTIONS.mediaAssets).where('teamId', '==', teamId)),
+    ]);
+
+    const liveEventData = evSnap.data();
+    if (!evSnap.exists || !liveEventData) {
+      throw new Error('Event not found.');
+    }
+    if (liveEventData.restartingAt) {
+      throw new TeamDeletionBlockedError('Event restart is currently in progress; please wait.');
+    }
+
+    const teamData = teamSnap.data();
+    if (!teamSnap.exists || !teamData || teamData.eventId !== event.id) {
+      return { found: false as const };
+    }
+
+    const teamName = String(teamData.name ?? '');
+    const teamNameLower = String(teamData.nameLower ?? teamName.trim().toLowerCase());
+    const nameLockRef = db
+      .collection(COLLECTIONS.uniqueLocks)
+      .doc(`team_name_${event.id}_${encodeLockPart(teamNameLower)}`);
+
+    const memberUserIds = Array.from(
+      new Set(
+        membersSnap.docs
+          .filter((d) => d.data()?.eventId === event.id)
+          .map((d) => String(d.data()?.userId ?? ''))
+          .filter(Boolean),
+      ),
+    );
+    const emRefs = memberUserIds.map((uid) =>
+      db.collection(COLLECTIONS.eventMembers).doc(`${event.id}_${uid}`),
+    );
+
+    const txIdemLockRefs = txSnap.docs
+      .filter((d) => d.data()?.eventId === event.id && typeof d.data()?.idempotencyKey === 'string')
+      .map((d) =>
+        db
+          .collection(COLLECTIONS.uniqueLocks)
+          .doc(`tx_idem_${encodeLockPart(String(d.data()!.idempotencyKey))}`),
+      );
+
+    // Collect URL-referenced media assets tied to logoUrl/avatarUrl in case teamId wasn't indexed on doc
+    const urlMediaRefs: FirestoreDocRef[] = [];
+    const seenMediaIds = new Set(mediaSnap.docs.map((d) => d.id));
+    for (const rawUrl of [teamData.logoUrl, teamData.avatarUrl]) {
+      if (typeof rawUrl === 'string' && rawUrl.startsWith('/api/media/')) {
+        const medId = rawUrl.slice('/api/media/'.length).split('?')[0];
+        if (medId && !seenMediaIds.has(medId)) {
+          seenMediaIds.add(medId);
+          urlMediaRefs.push(db.collection(COLLECTIONS.mediaAssets).doc(medId));
+        }
+      }
+    }
+
+    const [nameLockSnap, emSnaps, txLockSnaps, urlMediaSnaps] = await Promise.all([
+      tx.get(nameLockRef),
+      Promise.all(emRefs.map((ref) => tx.get(ref))),
+      Promise.all(txIdemLockRefs.map((ref) => tx.get(ref))),
+      Promise.all(urlMediaRefs.map((ref) => tx.get(ref))),
+    ]);
+
+    // 2. Live Auction Safety Enforcement
+    const unfinishedRounds = roundsSnap.docs
+      .map((d) => ({ ref: d.ref, data: d.data()! }))
+      .filter((r) => String(r.data.status ?? '') !== 'ROUND_COMPLETED');
+
+    if (liveEventData.status === 'LIVE' && unfinishedRounds.length > 0) {
+      throw new TeamDeletionBlockedError(
+        'Cannot delete a team while a live auction round is active. Pause the auction or complete the current turn first.',
+      );
+    }
+
+    const eventBidsForTeam = bidsSnap.docs.filter((d) => d.data()?.eventId === event.id);
+    const unfinishedRoundIds = new Set(unfinishedRounds.map((r) => r.ref.id));
+
+    for (const r of unfinishedRounds) {
+      const ranked = Array.isArray(r.data.rankedBidders)
+        ? (r.data.rankedBidders as Array<Record<string, unknown>>)
+        : [];
+      const isInRanked = ranked.some((rb) => rb.teamId === teamId);
+      const isWinner = r.data.winningTeamId === teamId;
+      const hasBidInRound = eventBidsForTeam.some(
+        (b) => String(b.data()?.roundId ?? '') === r.ref.id,
+      );
+      if (isInRanked || isWinner || hasBidInRound) {
+        throw new TeamDeletionBlockedError(
+          `Cannot delete "${teamName}" because it has active participation in Round #${String(
+            r.data.roundNumber ?? '',
+          )}. Complete or end the current round turn first.`,
+        );
+      }
+    }
+
+    const pendingRecovery = recoverySnap.docs.find(
+      (d) => d.data()?.eventId === event.id && d.data()?.status === 'PENDING_ANSWER',
+    );
+    if (pendingRecovery) {
+      throw new TeamDeletionBlockedError(
+        `Cannot delete "${teamName}" while a recovery question session is active.`,
+      );
+    }
+
+    // 3. Atomic Deletes & Consistent History Cleanup
+    tx.delete(teamRef);
+    if (nameLockSnap.exists) {
+      tx.delete(nameLockRef);
+    }
+
+    for (const mDoc of membersSnap.docs) {
+      if (mDoc.data()?.eventId === event.id || mDoc.data()?.teamId === teamId) {
+        tx.delete(mDoc.ref);
+      }
+    }
+
+    for (const emSnap of emSnaps) {
+      if (!emSnap.exists || !emSnap.data()) continue;
+      const emRole = String(emSnap.data()!.role ?? '');
+      if (emRole === 'TEAM_LEAD' || emRole === 'TEAM_MEMBER') {
+        tx.delete(emSnap.ref);
+      }
+    }
+
+    for (const bDoc of eventBidsForTeam) {
+      tx.delete(bDoc.ref);
+    }
+
+    const eventTxForTeam = txSnap.docs.filter((d) => d.data()?.eventId === event.id);
+    for (const tDoc of eventTxForTeam) {
+      tx.delete(tDoc.ref);
+    }
+
+    for (const lockSnap of txLockSnaps) {
+      if (lockSnap.exists) {
+        tx.delete(lockSnap.ref);
+      }
+    }
+
+    const eventRecoveryDocs = recoverySnap.docs.filter((d) => d.data()?.eventId === event.id);
+    for (const recDoc of eventRecoveryDocs) {
+      tx.delete(recDoc.ref);
+    }
+
+    const eventInviteDocs = invitesSnap.docs.filter((d) => d.data()?.eventId === event.id);
+    for (const invDoc of eventInviteDocs) {
+      tx.delete(invDoc.ref);
+    }
+
+    const storageObjectsToDelete: Array<{ storagePath: string; storageKey: string; provider?: string }> = [];
+    for (const medDoc of [...mediaSnap.docs, ...urlMediaSnaps]) {
+      if (!medDoc.exists || !medDoc.data()) continue;
+      const md = medDoc.data()!;
+      if (md.eventId && md.eventId !== event.id) continue;
+      if (md.kind === 'TEAM_LOGO' || md.kind === 'TEAM_AVATAR' || md.teamId === teamId) {
+        storageObjectsToDelete.push({
+          storagePath: String(md.storagePath ?? md.storageKey ?? ''),
+          storageKey: String(md.storageKey ?? ''),
+          provider: md.storageProvider as string | undefined,
+        });
+        tx.delete(medDoc.ref);
+      }
+    }
+
+    // Scrub deleted team from completed rounds' rankedBidders/winningTeamId while leaving all other teams intact
+    const nowIso = new Date().toISOString();
+    for (const rDoc of roundsSnap.docs) {
+      const rData = rDoc.data();
+      if (!rData || String(rData.status ?? '') !== 'ROUND_COMPLETED') continue;
+      const ranked = Array.isArray(rData.rankedBidders)
+        ? (rData.rankedBidders as Array<Record<string, unknown>>)
+        : [];
+      const hadInRanked = ranked.some((rb) => rb.teamId === teamId);
+      const wasWinner = rData.winningTeamId === teamId;
+      if (hadInRanked || wasWinner) {
+        const filteredRanked = ranked.filter((rb) => rb.teamId !== teamId);
+        tx.update(rDoc.ref, {
+          rankedBidders: filteredRanked,
+          winningTeamId: wasWinner ? null : (rData.winningTeamId ?? null),
+          updatedAt: nowIso,
+        });
+      }
+    }
+
+    // Update leaderboard snapshot with remaining teams only
+    const remainingRankings = teamsSnap.docs
+      .filter((d) => d.id !== teamId && d.data())
+      .map((d) => {
+        const t = d.data()!;
+        return {
+          teamId: d.id,
+          teamName: String(t.name ?? ''),
+          balance: Number(t.balance ?? 0),
+          correctAnswers: Number(t.correctAnswers ?? 0),
+          incorrectAnswers: Number(t.incorrectAnswers ?? 0),
+          createdAt: String(t.createdAt ?? ''),
+        };
+      })
+      .sort((a, b) => {
+        if (b.balance !== a.balance) return b.balance - a.balance;
+        if (b.correctAnswers !== a.correctAnswers) return b.correctAnswers - a.correctAnswers;
+        return a.createdAt.localeCompare(b.createdAt);
+      })
+      .map(({ createdAt: _c, ...rest }) => rest);
+
+    const snapId = `snap_${crypto.randomUUID()}`;
+    tx.set(db.collection(COLLECTIONS.leaderboardSnapshots).doc(snapId), {
+      id: snapId,
+      eventId: event.id,
+      roundId: null,
+      rankings: remainingRankings,
+      createdAt: nowIso,
+    });
+
+    logEventActivityInTx(
+      db,
+      tx,
+      event.id,
+      actorUserId,
+      actorRole,
+      'TEAM_DELETED',
+      `Organizer deleted team "${teamName}" (${memberUserIds.length} member(s), ${eventBidsForTeam.length} bid(s), ${eventTxForTeam.length} ledger transaction(s) removed).`,
+      { deletedTeamId: teamId, deletedTeamName: teamName },
+    );
+
+    return {
+      found: true as const,
+      deletedTeamId: teamId,
+      teamName,
+      removedCounts: {
+        members: memberUserIds.length,
+        bids: eventBidsForTeam.length,
+        transactions: eventTxForTeam.length,
+      },
+      storageObjectsToDelete,
+    };
+  });
+
+  if (!txResult.found) {
+    return txResult;
+  }
+
+  if (mediaStorage && txResult.storageObjectsToDelete.length > 0) {
+    await Promise.all(
+      txResult.storageObjectsToDelete
+        .filter((item) => item.provider !== 'inline_svg' && (item.storagePath || item.storageKey))
+        .map((item) =>
+          mediaStorage.delete(item.storagePath || item.storageKey, item.storageKey).catch(() => {}),
+        ),
+    );
+  }
+
+  return txResult;
 }
 
 export async function revealRoundAnswer(

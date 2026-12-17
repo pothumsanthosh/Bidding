@@ -111,7 +111,7 @@ export function createApp(ctx: AppContext) {
   app.use('/api/platform', createPlatformRouter(ctx.db));
   app.use('/api/events', createEventsRouter(ctx.db, mediaDir, ctx.hub));
   app.use('/api/media', createMediaRouter(ctx.db, mediaDir, ctx.mediaStorage));
-  app.use('/api/events/:eventId/teams', createTeamsRouter(ctx.db, ctx.hub));
+  app.use('/api/events/:eventId/teams', createTeamsRouter(ctx.db, ctx.hub, ctx.mediaStorage));
   app.use('/api/events/:eventId/questions', createQuestionsRouter(ctx.db, mediaDir));
   app.use('/api/events/:eventId/live', createAuctionRouter(ctx.db, ctx.hub));
   app.use('/api/events/:eventId/credits', createCreditsRouter(ctx.db, ctx.hub));
